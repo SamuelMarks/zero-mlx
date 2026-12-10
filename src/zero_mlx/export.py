@@ -1,34 +1,85 @@
-"""Function export, import, and graph visualization utilities for zero_mlx."""
+"""Function export, import, and graph visualization utilities (`mlx.core.export`) for `zero_mlx`."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
 from types import TracebackType
-from typing import IO, Callable, Protocol, Union
+from typing import IO, Callable, Protocol, Sequence, Union
 
-from ml_switcheroo_compiler.interpreter.evaluator import EvalValue, evaluate_graph
-import ml_switcheroo_compiler.tracing as tracing
+from ml_switcheroo_compiler.interpreter.environment import InterpreterValue, as_eval_value
+from ml_switcheroo_compiler.interpreter.evaluator import evaluate_graph
 from ml_switcheroo_compiler.tracing.tracer import ProxyTensor, _tracer
-from ml_switcheroo_ir import LogicalEdge, LogicalGraph, LogicalNode
+from ml_switcheroo_ir import (
+    LogicalEdge,
+    LogicalGraph,
+    LogicalNode,
+    prove_acyclic_sorted,
+)
+from ml_switcheroo_ir.typeclasses import Codec, CodecError, Err, Ok, Result
+import pydantic
+from pydantic import JsonValue
 
+from zero_mlx._errors import (
+    ExportCodecFault,
+    ExportFileNotFoundFault,
+    ExportShapeMismatchFault,
+    raise_mlx_boundary,
+)
+from zero_mlx._narrow import array_from_interpreter_value
 from zero_mlx._types import ArrayInput, NestedSequence, Scalar
 from zero_mlx.array import array
-from zero_mlx.dtypes import DType
+from zero_mlx.dtypes import DType, resolve_dtype
 
-TraceEntryValue = Union[
-    list[list[int]],
-    dict[str, list[int]],
-    dict[str, Union[str, list[str], dict[str, str], None]],
-    list[dict[str, Union[str, int]]],
-    list[dict[str, Union[str, list[int], NestedSequence, Scalar]]],
-]
-ExportPayloadValue = Union[
-    bool,
-    int,
-    dict[str, str],
-    list[dict[str, TraceEntryValue]],
-]
+
+@dataclass(frozen=True)
+class TracedNodeOutputSpec:
+    """Closed output-spec variant binding an exported output slot to a traced IR `node_id`."""
+
+    node_id: str
+    dtype: DType
+
+
+@dataclass(frozen=True)
+class TracedConstOutputSpec:
+    """Closed output-spec variant binding an exported output slot to a constant `eager_outputs` index."""
+
+    const_index: int
+    dtype: DType
+
+
+TracedOutputSpec = Union[TracedNodeOutputSpec, TracedConstOutputSpec]
+
+
+@dataclass(frozen=True)
+class EagerOutputRecord:
+    """Frozen eager fallback record storing exact dtype, shape, and flattened scalar payload."""
+
+    dtype: DType
+    shape: tuple[int, ...]
+    flat_data: tuple[Scalar, ...]
+
+
+@dataclass(frozen=True)
+class TracedFunctionRecord:
+    """Frozen algebraic record capturing a single traced function specialization."""
+
+    input_shapes: tuple[tuple[int, ...], ...]
+    kwarg_shapes: dict[str, tuple[int, ...]]
+    graph: LogicalGraph
+    out_specs: tuple[TracedOutputSpec, ...]
+    eager_outputs: tuple[EagerOutputRecord, ...]
+
+
+@dataclass(frozen=True)
+class ExportArchiveRecord:
+    """Frozen algebraic `.mlxfn` archive payload serialized and deserialized via `EXPORT_ARCHIVE_JSON_CODEC`."""
+
+    shapeless: bool
+    metadata: dict[str, str]
+    num_traces: int
+    trace_entries: tuple[TracedFunctionRecord, ...]
 
 
 class ExportableFunction(Protocol):
@@ -66,12 +117,505 @@ class ImportedFunction(Protocol):
 NL: str = chr(10)
 
 
-def _trace_function_to_entry(
+def _flatten_to_scalars(raw: Scalar | list[Scalar | NestedSequence]) -> tuple[Scalar, ...]:
+    """Extract flat scalar elements from a 1D reshaped `.tolist()` payload.
+
+    Args:
+        raw: Scalar or 1D list returned by `arr.reshape(-1).tolist()`.
+
+    Returns:
+        Tuple of Python `Scalar` values.
+
+    """
+    if isinstance(raw, (int, float, bool, complex)):
+        return (raw,)
+    out: list[Scalar] = []
+    for item in raw:
+        if isinstance(item, (int, float, bool, complex)):
+            out.append(item)
+    return tuple(out)
+
+
+def _scalar_to_json(val: Scalar) -> JsonValue:
+    """Encode a Python `Scalar` (including `complex`) into a JSON-compatible `JsonValue`.
+
+    Args:
+        val: Python `int`, `float`, `bool`, or `complex` scalar.
+
+    Returns:
+        JSON-serializable representation of `val`.
+
+    """
+    if isinstance(val, complex):
+        return {"__complex__": [val.real, val.imag]}
+    return val
+
+
+def _scalar_from_json(wire: JsonValue) -> Result[CodecError, Scalar]:
+    """Decode a `JsonValue` back into a Python `Scalar` (`bool`, `int`, `float`, or `complex`).
+
+    Args:
+        wire: Candidate JSON scalar or encoded complex dictionary.
+
+    Returns:
+        `Ok(Scalar)` on valid input, else `Err(CodecError)`.
+
+    """
+    if isinstance(wire, (bool, int, float)):
+        return Ok(wire)
+    if isinstance(wire, dict) and "__complex__" in wire:
+        pair = wire["__complex__"]
+        if (
+            isinstance(pair, list)
+            and len(pair) == 2
+            and isinstance(pair[0], (int, float))
+            and isinstance(pair[1], (int, float))
+        ):
+            return Ok(complex(float(pair[0]), float(pair[1])))
+    return Err(
+        CodecError(
+            path=("flat_data",),
+            expected="bool | int | float | encoded complex",
+            actual_description=type(wire).__name__,
+            message="Invalid scalar entry in exported eager output",
+        )
+    )
+
+
+def _encode_output_spec(spec: TracedOutputSpec) -> JsonValue:
+    """Serialize a `TracedOutputSpec` variant into a deterministic JSON dictionary.
+
+    Args:
+        spec: Closed `TracedOutputSpec` variant.
+
+    Returns:
+        JSON dictionary encoding `spec`.
+
+    """
+    if isinstance(spec, TracedNodeOutputSpec):
+        return {"kind": "node", "id": spec.node_id, "dtype": spec.dtype.value}
+    return {"kind": "const", "index": spec.const_index, "dtype": spec.dtype.value}
+
+
+def _decode_output_spec(wire: JsonValue, idx: int) -> Result[CodecError, TracedOutputSpec]:
+    """Deserialize a JSON dictionary into a closed `TracedOutputSpec` sum variant.
+
+    Args:
+        wire: Candidate JSON specification dictionary.
+        idx: Output slot index for breadcrumb diagnostics.
+
+    Returns:
+        `Ok(TracedOutputSpec)` or `Err(CodecError)`.
+
+    """
+    if not isinstance(wire, dict):
+        return Err(
+            CodecError(
+                path=("out_specs", idx),
+                expected="dict",
+                actual_description=type(wire).__name__,
+                message="Output specification must be a JSON object",
+            )
+        )
+    raw_dt = wire.get("dtype", "float32")
+    dt = resolve_dtype(str(raw_dt))
+    kind = wire.get("kind")
+    if kind == "node" and isinstance(wire.get("id"), str):
+        return Ok(TracedNodeOutputSpec(node_id=str(wire["id"]), dtype=dt))
+    if kind == "const":
+        raw_idx = wire.get("index", 0)
+        c_idx = raw_idx if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) else 0
+        return Ok(TracedConstOutputSpec(const_index=c_idx, dtype=dt))
+    return Err(
+        CodecError(
+            path=("out_specs", idx),
+            expected="node or const spec",
+            actual_description=str(kind),
+            message="Unrecognized output specification kind",
+        )
+    )
+
+
+def _encode_eager_record(rec: EagerOutputRecord) -> JsonValue:
+    """Serialize an `EagerOutputRecord` into a JSON object.
+
+    Args:
+        rec: Frozen `EagerOutputRecord` instance.
+
+    Returns:
+        JSON dictionary representation.
+
+    """
+    shape_json: list[JsonValue] = [int(d) for d in rec.shape]
+    data_json: list[JsonValue] = [_scalar_to_json(s) for s in rec.flat_data]
+    return {
+        "dtype": rec.dtype.value,
+        "shape": shape_json,
+        "data": data_json,
+    }
+
+
+def _decode_int_shape(wire: JsonValue, field_name: str) -> Result[CodecError, tuple[int, ...]]:
+    """Decode a JSON list of non-boolean integers into a `tuple[int, ...]` shape.
+
+    Args:
+        wire: Candidate JSON array of integer dimensions.
+        field_name: Field breadcrumb label.
+
+    Returns:
+        `Ok(tuple[int, ...])` or `Err(CodecError)`.
+
+    """
+    if not isinstance(wire, list):
+        return Err(
+            CodecError(
+                path=(field_name,),
+                expected="list[int]",
+                actual_description=type(wire).__name__,
+                message="Shape must be a JSON list of integers",
+            )
+        )
+    dims: list[int] = []
+    for pos, item in enumerate(wire):
+        if not isinstance(item, int) or isinstance(item, bool):
+            return Err(
+                CodecError(
+                    path=(field_name, pos),
+                    expected="int",
+                    actual_description=type(item).__name__,
+                    message="Shape dimension must be a non-boolean integer",
+                )
+            )
+        dims.append(item)
+    return Ok(tuple(dims))
+
+
+def _decode_eager_record(wire: JsonValue, idx: int) -> Result[CodecError, EagerOutputRecord]:
+    """Deserialize a JSON object into a validated `EagerOutputRecord`.
+
+    Args:
+        wire: Candidate JSON object.
+        idx: Output index for error breadcrumbs.
+
+    Returns:
+        `Ok(EagerOutputRecord)` or `Err(CodecError)`.
+
+    """
+    if not isinstance(wire, dict):
+        return Err(
+            CodecError(
+                path=("eager_outputs", idx),
+                expected="dict",
+                actual_description=type(wire).__name__,
+                message="Eager output entry must be a JSON object",
+            )
+        )
+    dt = resolve_dtype(str(wire.get("dtype", "float32")))
+    shp_res = _decode_int_shape(wire.get("shape", []), "shape")
+    if isinstance(shp_res, Err):
+        return Err(shp_res.error.prepend_path(idx).prepend_path("eager_outputs"))
+    raw_data = wire.get("data", [])
+    if not isinstance(raw_data, list):
+        return Err(
+            CodecError(
+                path=("eager_outputs", idx, "data"),
+                expected="list",
+                actual_description=type(raw_data).__name__,
+                message="Eager output data must be a JSON list",
+            )
+        )
+    scalars: list[Scalar] = []
+    for s_idx, item in enumerate(raw_data):
+        sc_res = _scalar_from_json(item)
+        if isinstance(sc_res, Err):
+            return Err(
+                sc_res.error.prepend_path(s_idx).prepend_path(idx).prepend_path("eager_outputs")
+            )
+        scalars.append(sc_res.value)
+    return Ok(EagerOutputRecord(dtype=dt, shape=shp_res.value, flat_data=tuple(scalars)))
+
+
+def _encode_trace_record(entry: TracedFunctionRecord) -> JsonValue:
+    """Serialize a `TracedFunctionRecord` into a JSON-compatible dictionary.
+
+    Args:
+        entry: Frozen `TracedFunctionRecord` to encode.
+
+    Returns:
+        JSON object encoding `entry`.
+
+    """
+    in_shapes_json: list[JsonValue] = [[int(d) for d in shp] for shp in entry.input_shapes]
+    kw_shapes_json: dict[str, JsonValue] = {
+        k: [int(d) for d in shp] for k, shp in entry.kwarg_shapes.items()
+    }
+    graph_raw: JsonValue = json.loads(entry.graph.model_dump_json())
+    specs_json: list[JsonValue] = [_encode_output_spec(s) for s in entry.out_specs]
+    eager_json: list[JsonValue] = [_encode_eager_record(e) for e in entry.eager_outputs]
+    return {
+        "input_shapes": in_shapes_json,
+        "kwarg_shapes": kw_shapes_json,
+        "graph": graph_raw,
+        "out_specs": specs_json,
+        "eager_outputs": eager_json,
+    }
+
+
+def _decode_logical_graph(raw_graph: JsonValue, idx: int) -> Result[CodecError, LogicalGraph]:
+    """Hydrate a serialized `LogicalGraph` JSON dictionary into `LogicalNode` and `LogicalEdge` models.
+
+    Args:
+        raw_graph: Candidate JSON dictionary encoding a `LogicalGraph`.
+        idx: Trace entry index for error breadcrumbs.
+
+    Returns:
+        `Ok(LogicalGraph)` on valid schema, else `Err(CodecError)`.
+
+    """
+    if not isinstance(raw_graph, dict):
+        return Err(
+            CodecError(
+                path=("trace_entries", idx, "graph"),
+                expected="dict",
+                actual_description=type(raw_graph).__name__,
+                message="graph must be a JSON object",
+            )
+        )
+    raw_nodes = raw_graph.get("nodes", {})
+    raw_edges = raw_graph.get("edges", [])
+    raw_inputs = raw_graph.get("inputs", [])
+    raw_outputs = raw_graph.get("outputs", [])
+    if (
+        not isinstance(raw_nodes, dict)
+        or not isinstance(raw_edges, list)
+        or not isinstance(raw_inputs, list)
+        or not isinstance(raw_outputs, list)
+    ):
+        return Err(
+            CodecError(
+                path=("trace_entries", idx, "graph"),
+                expected="LogicalGraph fields",
+                actual_description="invalid field container types",
+                message="nodes must be dict and edges/inputs/outputs must be lists",
+            )
+        )
+    try:
+        nodes_map: dict[str, LogicalNode] = {
+            str(k): LogicalNode.model_validate(v) for k, v in raw_nodes.items()
+        }
+        edges_list: list[LogicalEdge] = [LogicalEdge.model_validate(e) for e in raw_edges]
+        return Ok(
+            LogicalGraph(
+                name=str(raw_graph.get("name", "exported_fn")),
+                nodes=nodes_map,
+                edges=edges_list,
+                inputs=[str(i) for i in raw_inputs],
+                outputs=[str(o) for o in raw_outputs],
+            )
+        )
+    except (pydantic.ValidationError, ValueError, TypeError) as exc:
+        return Err(
+            CodecError(
+                path=("trace_entries", idx, "graph"),
+                expected="LogicalGraph",
+                actual_description="invalid node or edge payload",
+                message=str(exc),
+            )
+        )
+
+
+def _decode_trace_record(wire: JsonValue, idx: int) -> Result[CodecError, TracedFunctionRecord]:
+    """Deserialize a JSON trace object into a `TracedFunctionRecord`.
+
+    Args:
+        wire: Candidate JSON trace dictionary.
+        idx: Trace index for breadcrumb diagnostics.
+
+    Returns:
+        `Ok(TracedFunctionRecord)` or `Err(CodecError)`.
+
+    """
+    if not isinstance(wire, dict):
+        return Err(
+            CodecError(
+                path=("trace_entries", idx),
+                expected="dict",
+                actual_description=type(wire).__name__,
+                message="Trace entry must be a JSON object",
+            )
+        )
+    raw_in_shapes = wire.get("input_shapes", [])
+    if not isinstance(raw_in_shapes, list):
+        return Err(
+            CodecError(
+                path=("trace_entries", idx, "input_shapes"),
+                expected="list[list[int]]",
+                actual_description=type(raw_in_shapes).__name__,
+                message="input_shapes must be a JSON list",
+            )
+        )
+    in_shapes: list[tuple[int, ...]] = []
+    for s_idx, raw_s in enumerate(raw_in_shapes):
+        s_res = _decode_int_shape(raw_s, "input_shapes")
+        if isinstance(s_res, Err):
+            return Err(
+                s_res.error.prepend_path(s_idx).prepend_path(idx).prepend_path("trace_entries")
+            )
+        in_shapes.append(s_res.value)
+
+    raw_kw_shapes = wire.get("kwarg_shapes", {})
+    kw_shapes: dict[str, tuple[int, ...]] = {}
+    if isinstance(raw_kw_shapes, dict):
+        for k, raw_ks in raw_kw_shapes.items():
+            ks_res = _decode_int_shape(raw_ks, f"kwarg_shapes.{k}")
+            if isinstance(ks_res, Err):
+                return Err(ks_res.error.prepend_path(idx).prepend_path("trace_entries"))
+            kw_shapes[str(k)] = ks_res.value
+
+    raw_graph = wire.get("graph", {"name": "exported_fn"})
+    graph_res = _decode_logical_graph(raw_graph, idx)
+    if isinstance(graph_res, Err):
+        return graph_res
+    graph = graph_res.value
+
+    raw_specs = wire.get("out_specs", [])
+    if not isinstance(raw_specs, list):
+        return Err(
+            CodecError(
+                path=("trace_entries", idx, "out_specs"),
+                expected="list",
+                actual_description=type(raw_specs).__name__,
+                message="out_specs must be a JSON list",
+            )
+        )
+    specs: list[TracedOutputSpec] = []
+    for sp_idx, raw_sp in enumerate(raw_specs):
+        sp_res = _decode_output_spec(raw_sp, sp_idx)
+        if isinstance(sp_res, Err):
+            return Err(sp_res.error.prepend_path(idx).prepend_path("trace_entries"))
+        specs.append(sp_res.value)
+
+    raw_eager = wire.get("eager_outputs", [])
+    if not isinstance(raw_eager, list):
+        return Err(
+            CodecError(
+                path=("trace_entries", idx, "eager_outputs"),
+                expected="list",
+                actual_description=type(raw_eager).__name__,
+                message="eager_outputs must be a JSON list",
+            )
+        )
+    eagers: list[EagerOutputRecord] = []
+    for eg_idx, raw_eg in enumerate(raw_eager):
+        eg_res = _decode_eager_record(raw_eg, eg_idx)
+        if isinstance(eg_res, Err):
+            return Err(eg_res.error.prepend_path(idx).prepend_path("trace_entries"))
+        eagers.append(eg_res.value)
+
+    return Ok(
+        TracedFunctionRecord(
+            input_shapes=tuple(in_shapes),
+            kwarg_shapes=kw_shapes,
+            graph=graph,
+            out_specs=tuple(specs),
+            eager_outputs=tuple(eagers),
+        )
+    )
+
+
+def _encode_export_archive(archive: ExportArchiveRecord) -> JsonValue:
+    """Encode an `ExportArchiveRecord` into a JSON wire payload.
+
+    Args:
+        archive: Frozen `ExportArchiveRecord` instance.
+
+    Returns:
+        JSON dictionary suitable for `.mlxfn` persistence.
+
+    """
+    meta_json: dict[str, JsonValue] = {str(k): str(v) for k, v in archive.metadata.items()}
+    entries_json: list[JsonValue] = [_encode_trace_record(e) for e in archive.trace_entries]
+    return {
+        "shapeless": archive.shapeless,
+        "metadata": meta_json,
+        "num_traces": archive.num_traces,
+        "trace_entries": entries_json,
+    }
+
+
+def _decode_export_archive(wire: JsonValue) -> Result[CodecError, ExportArchiveRecord]:
+    """Decode a `.mlxfn` JSON wire payload into a validated `ExportArchiveRecord`.
+
+    Args:
+        wire: Parsed JSON value from `.mlxfn`.
+
+    Returns:
+        `Ok(ExportArchiveRecord)` or `Err(CodecError)`.
+
+    """
+    if not isinstance(wire, dict):
+        return Err(
+            CodecError(
+                path=(),
+                expected="dict",
+                actual_description=type(wire).__name__,
+                message="Top-level .mlxfn payload must be a JSON object",
+            )
+        )
+    shapeless: bool = bool(wire.get("shapeless", False))
+    raw_meta = wire.get("metadata", {})
+    if not isinstance(raw_meta, dict):
+        return Err(
+            CodecError(
+                path=("metadata",),
+                expected="dict[str, str]",
+                actual_description=type(raw_meta).__name__,
+                message="metadata must be a JSON object",
+            )
+        )
+    metadata: dict[str, str] = {str(k): str(v) for k, v in raw_meta.items()}
+    raw_entries = wire.get("trace_entries", [])
+    if not isinstance(raw_entries, list):
+        return Err(
+            CodecError(
+                path=("trace_entries",),
+                expected="list",
+                actual_description=type(raw_entries).__name__,
+                message="trace_entries must be a JSON list",
+            )
+        )
+    entries: list[TracedFunctionRecord] = []
+    for idx, item in enumerate(raw_entries):
+        rec_res = _decode_trace_record(item, idx)
+        if isinstance(rec_res, Err):
+            return rec_res
+        entries.append(rec_res.value)
+    raw_num = wire.get("num_traces", len(entries))
+    num_traces = (
+        raw_num if isinstance(raw_num, int) and not isinstance(raw_num, bool) else len(entries)
+    )
+    return Ok(
+        ExportArchiveRecord(
+            shapeless=shapeless,
+            metadata=metadata,
+            num_traces=num_traces,
+            trace_entries=tuple(entries),
+        )
+    )
+
+
+EXPORT_ARCHIVE_JSON_CODEC: Codec[JsonValue, ExportArchiveRecord] = Codec(
+    encode=_encode_export_archive,
+    decode=_decode_export_archive,
+)
+
+
+def _trace_function_to_record(
     fun: ExportableFunction,
     arr_args: tuple[array, ...],
     arr_kwargs: dict[str, array],
-) -> dict[str, TraceEntryValue]:
-    """Trace `fun(*arr_args, **arr_kwargs)` into a serializable `LogicalGraph` entry.
+) -> TracedFunctionRecord:
+    """Trace `fun(*arr_args, **arr_kwargs)` into a strongly-typed `TracedFunctionRecord`.
 
     Args:
         fun: Function to trace.
@@ -79,22 +623,22 @@ def _trace_function_to_entry(
         arr_kwargs: Keyword `array` inputs.
 
     Returns:
-        Dictionary containing the serialized `LogicalGraph`, input shapes, and fallback outputs.
+        Frozen `TracedFunctionRecord` holding the traced `LogicalGraph` and fallback outputs.
 
     """
     eager_res = fun(*arr_args, **arr_kwargs)
-    eager_tup = eager_res if isinstance(eager_res, tuple) else (eager_res,)
-    eager_specs: list[dict[str, str | list[int] | NestedSequence | Scalar]] = [
-        {
-            "dtype": (r if isinstance(r, array) else array(r)).dtype.value,
-            "shape": list((r if isinstance(r, array) else array(r)).shape),
-            "data": (r if isinstance(r, array) else array(r)).reshape(-1).tolist(),
-        }
+    eager_tup: tuple[array, ...] = eager_res if isinstance(eager_res, tuple) else (eager_res,)
+    eager_records: list[EagerOutputRecord] = [
+        EagerOutputRecord(
+            dtype=r.dtype,
+            shape=r.shape,
+            flat_data=_flatten_to_scalars(r.reshape(-1).tolist()),
+        )
         for r in eager_tup
     ]
 
     graph = _tracer.start_tracing("exported_fn")
-    out_specs: list[dict[str, str | int]] = []
+    out_specs: list[TracedOutputSpec] = []
     try:
         proxy_args: list[array] = []
         for idx, a in enumerate(arr_args):
@@ -109,28 +653,84 @@ def _trace_function_to_entry(
             proxy_kwargs[k] = p_kw
 
         traced_res = fun(*proxy_args, **proxy_kwargs)
-        traced_tup = traced_res if isinstance(traced_res, tuple) else (traced_res,)
-        for out_idx, r in enumerate(traced_tup):
-            r_arr = r if isinstance(r, array) else array(r)
+        traced_tup: tuple[array, ...] = (
+            traced_res if isinstance(traced_res, tuple) else (traced_res,)
+        )
+        for out_idx, r_arr in enumerate(traced_tup):
             if isinstance(r_arr._tensor.data, ProxyTensor):
                 node_id = r_arr._tensor.data.id
                 if node_id not in graph.outputs:
                     graph.outputs.append(node_id)
-                out_specs.append({"kind": "node", "id": node_id, "dtype": r_arr.dtype.value})
+                out_specs.append(TracedNodeOutputSpec(node_id=node_id, dtype=r_arr.dtype))
             else:
-                out_specs.append({"kind": "const", "index": out_idx, "dtype": r_arr.dtype.value})
+                out_specs.append(TracedConstOutputSpec(const_index=out_idx, dtype=r_arr.dtype))
     finally:
-        if tracing.global_tracing_state.is_tracing:
-            _tracer.stop_tracing()
+        _tracer.stop_tracing()
 
-    graph_dict: dict[str, str | list[str] | dict[str, str] | None] = graph.model_dump(mode="json")
-    return {
-        "input_shapes": [list(a.shape) for a in arr_args],
-        "kwarg_shapes": {k: list(v.shape) for k, v in arr_kwargs.items()},
-        "graph": graph_dict,
-        "out_specs": out_specs,
-        "eager_outputs": eager_specs,
-    }
+    return TracedFunctionRecord(
+        input_shapes=tuple(a.shape for a in arr_args),
+        kwarg_shapes={k: v.shape for k, v in arr_kwargs.items()},
+        graph=graph,
+        out_specs=tuple(out_specs),
+        eager_outputs=tuple(eager_records),
+    )
+
+
+def _materialize_eager_record(rec: EagerOutputRecord) -> array:
+    """Reconstruct a `zero_mlx.array` from a frozen `EagerOutputRecord`.
+
+    Args:
+        rec: Frozen `EagerOutputRecord`.
+
+    Returns:
+        Reshaped `zero_mlx.array` with `rec.dtype` and `rec.shape`.
+
+    """
+    return array(list(rec.flat_data), dtype=rec.dtype).reshape(rec.shape)
+
+
+def _evaluate_trace_record(
+    record: TracedFunctionRecord,
+    arr_args: tuple[array, ...],
+    arr_kwargs: dict[str, array],
+) -> tuple[array, ...]:
+    """Evaluate a `TracedFunctionRecord` via `prove_acyclic_sorted` and `evaluate_graph`.
+
+    Args:
+        record: Validated `TracedFunctionRecord`.
+        arr_args: Positional input arrays.
+        arr_kwargs: Keyword input arrays.
+
+    Returns:
+        Tuple of evaluated output `array` objects.
+
+    """
+    if record.out_specs and record.graph.outputs:
+        proven_res = prove_acyclic_sorted(record.graph)
+        if isinstance(proven_res, Ok):
+            env_inputs: dict[str, InterpreterValue] = {
+                f"arg_{idx}": as_eval_value(a._tensor.data) for idx, a in enumerate(arr_args)
+            }
+            for k, v in arr_kwargs.items():
+                env_inputs[f"kw_{k}"] = as_eval_value(v._tensor.data)
+            evaluated = evaluate_graph(proven_res.value, env_inputs)
+            outputs: list[array] = []
+            for spec in record.out_specs:
+                if isinstance(spec, TracedNodeOutputSpec):
+                    outputs.append(
+                        array_from_interpreter_value(
+                            evaluated[spec.node_id],
+                            dtype=spec.dtype,
+                            op_name="import_function",
+                        )
+                    )
+                else:
+                    outputs.append(
+                        _materialize_eager_record(record.eager_outputs[spec.const_index])
+                    )
+            return tuple(outputs)
+
+    return tuple(_materialize_eager_record(item) for item in record.eager_outputs)
 
 
 class FunctionExporter:
@@ -158,7 +758,7 @@ class FunctionExporter:
         self.shapeless: bool = shapeless
         self.metadata: dict[str, str] = dict(metadata) if metadata is not None else {}
         self.traces: list[tuple[tuple[array, ...], dict[str, array]]] = []
-        self._trace_entries: list[dict[str, TraceEntryValue]] = []
+        self._trace_records: list[TracedFunctionRecord] = []
         self._closed: bool = False
 
     def __call__(self, *args: ArrayInput, **kwargs: ArrayInput) -> None:
@@ -178,27 +778,28 @@ class FunctionExporter:
         arr_kwargs = {k: (v if isinstance(v, array) else array(v)) for k, v in kwargs.items()}
         self.traces.append((arr_args, arr_kwargs))
         if self.fun is not None:
-            self._trace_entries.append(_trace_function_to_entry(self.fun, arr_args, arr_kwargs))
+            self._trace_records.append(_trace_function_to_record(self.fun, arr_args, arr_kwargs))
         self._flush()
 
-    def _serialize_payload(self) -> dict[str, ExportPayloadValue]:
-        """Construct the JSON-serializable `.mlxfn` dictionary payload.
+    def _build_archive_record(self) -> ExportArchiveRecord:
+        """Construct the immutable `ExportArchiveRecord` for the recorded traces.
 
         Returns:
-            Dictionary containing `shapeless`, `metadata`, `num_traces`, and `trace_entries`.
+            Frozen `ExportArchiveRecord` snapshot.
 
         """
-        return {
-            "shapeless": self.shapeless,
-            "metadata": self.metadata,
-            "num_traces": len(self.traces),
-            "trace_entries": self._trace_entries,
-        }
+        return ExportArchiveRecord(
+            shapeless=self.shapeless,
+            metadata=dict(self.metadata),
+            num_traces=len(self.traces),
+            trace_entries=tuple(self._trace_records),
+        )
 
     def _flush(self) -> None:
-        """Write serialized function metadata and traced IR graphs to `self.file`."""
+        """Encode the archive via `EXPORT_ARCHIVE_JSON_CODEC` and write it to `self.file`."""
+        wire_payload: JsonValue = EXPORT_ARCHIVE_JSON_CODEC.encode(self._build_archive_record())
         with open(self.file, "w", encoding="utf-8") as f:
-            json.dump(self._serialize_payload(), f)
+            json.dump(wire_payload, f)
 
     def __enter__(self) -> FunctionExporter:
         """Enter the exporter context manager.
@@ -279,102 +880,50 @@ def export_function(
     else:
         arr_args = tuple(a if isinstance(a, array) else array(a) for a in args)
         arr_kwargs = {k: (v if isinstance(v, array) else array(v)) for k, v in kwargs.items()}
-        entry = _trace_function_to_entry(fun, arr_args, arr_kwargs)
-        payload_bytes = json.dumps(
-            {
-                "shapeless": shapeless,
-                "metadata": metadata or {},
-                "num_traces": 1,
-                "trace_entries": [entry],
-            }
-        ).encode("utf-8")
+        record = _trace_function_to_record(fun, arr_args, arr_kwargs)
+        archive = ExportArchiveRecord(
+            shapeless=shapeless,
+            metadata=dict(metadata) if metadata is not None else {},
+            num_traces=1,
+            trace_entries=(record,),
+        )
+        payload_bytes = json.dumps(EXPORT_ARCHIVE_JSON_CODEC.encode(archive)).encode("utf-8")
         file_or_callback(payload_bytes)
 
 
-def _evaluate_trace_entry(
-    entry: dict[str, str | list[dict[str, str | int | list[int] | list[float]]]],
-    arr_args: tuple[array, ...],
-    arr_kwargs: dict[str, array],
-) -> tuple[array, ...]:
-    """Evaluate a deserialized trace entry using `evaluate_graph` on `(arr_args, arr_kwargs)`.
+def _load_archive_from_path(
+    file: str,
+) -> Result[ExportFileNotFoundFault | ExportCodecFault, ExportArchiveRecord]:
+    """Read and decode a `.mlxfn` archive totally into `Result[..., ExportArchiveRecord]`.
 
     Args:
-        entry: Deserialized trace dictionary from `.mlxfn`.
-        arr_args: Positional input arrays.
-        arr_kwargs: Keyword input arrays.
+        file: Path to the `.mlxfn` file on disk.
 
     Returns:
-        Tuple of evaluated output `array` objects.
+        `Ok(ExportArchiveRecord)` or `Err(ExportFileNotFoundFault | ExportCodecFault)`.
 
     """
-    raw_graph = entry.get("graph")
-    raw_specs = entry.get("out_specs", [])
-    raw_eager = entry.get("eager_outputs", [])
-    eager_list = raw_eager if isinstance(raw_eager, list) else []
-
-    if isinstance(raw_graph, dict) and isinstance(raw_specs, list) and raw_specs:
-        raw_nodes = raw_graph.get("nodes", {})
-        raw_edges = raw_graph.get("edges", [])
-        raw_inputs = raw_graph.get("inputs", [])
-        raw_outputs = raw_graph.get("outputs", [])
-        nodes_map: dict[str, LogicalNode] = (
-            {
-                str(k): LogicalNode.model_validate(v)
-                for k, v in raw_nodes.items()
-                if isinstance(v, dict)
-            }
-            if isinstance(raw_nodes, dict)
-            else {}
-        )
-        edges_list: list[LogicalEdge] = (
-            [LogicalEdge.model_validate(e) for e in raw_edges if isinstance(e, dict)]
-            if isinstance(raw_edges, list)
-            else []
-        )
-        graph = LogicalGraph(
-            name=str(raw_graph.get("name", "exported_fn")),
-            nodes=nodes_map,
-            edges=edges_list,
-            inputs=[str(i) for i in raw_inputs] if isinstance(raw_inputs, list) else [],
-            outputs=[str(o) for o in raw_outputs] if isinstance(raw_outputs, list) else [],
-        )
-        if graph.outputs:
-            env_inputs: dict[str, EvalValue] = {
-                f"arg_{idx}": a._tensor.data for idx, a in enumerate(arr_args)
-            }
-            for k, v in arr_kwargs.items():
-                env_inputs[f"kw_{k}"] = v._tensor.data
-            evaluated = evaluate_graph(graph, env_inputs)
-            outputs: list[array] = []
-            for spec in raw_specs:
-                if isinstance(spec, dict) and spec.get("kind") == "node":
-                    node_id = str(spec["id"])
-                    dt = DType(str(spec.get("dtype", "float32")))
-                    outputs.append(array(evaluated[node_id], dtype=dt))
-                elif isinstance(spec, dict):
-                    c_idx = int(spec.get("index", 0))
-                    c_item = eager_list[c_idx]
-                    if isinstance(c_item, dict):
-                        c_dt = DType(str(c_item.get("dtype", "float32")))
-                        c_raw_shp = c_item.get("shape", [])
-                        c_shp = (
-                            tuple(int(d) for d in c_raw_shp) if isinstance(c_raw_shp, list) else ()
-                        )
-                        c_data = c_item.get("data", [])
-                        c_list = c_data if isinstance(c_data, list) else []
-                        outputs.append(array(c_list, dtype=c_dt).reshape(c_shp))
-            return tuple(outputs)
-
-    out_fallback: list[array] = []
-    for item in eager_list:
-        if isinstance(item, dict):
-            i_dt = DType(str(item.get("dtype", "float32")))
-            i_raw_shp = item.get("shape", [])
-            i_shp = tuple(int(d) for d in i_raw_shp) if isinstance(i_raw_shp, list) else ()
-            i_data = item.get("data", [])
-            i_list = i_data if isinstance(i_data, list) else []
-            out_fallback.append(array(i_list, dtype=i_dt).reshape(i_shp))
-    return tuple(out_fallback)
+    abs_path = os.path.abspath(file)
+    if not os.path.exists(abs_path):
+        return Err(ExportFileNotFoundFault(path=file))
+    with open(abs_path, encoding="utf-8") as f:
+        try:
+            raw_json: JsonValue = json.load(f)
+        except json.JSONDecodeError as exc:
+            return Err(
+                ExportCodecFault(
+                    codec_error=CodecError(
+                        path=(),
+                        expected="valid JSON",
+                        actual_description="malformed JSON",
+                        message=str(exc),
+                    )
+                )
+            )
+    decoded = EXPORT_ARCHIVE_JSON_CODEC.decode(raw_json)
+    if isinstance(decoded, Err):
+        return Err(ExportCodecFault(codec_error=decoded.error))
+    return Ok(decoded.value)
 
 
 def import_function(
@@ -391,18 +940,10 @@ def import_function(
 
     Raises:
         FileNotFoundError: If `file` does not exist.
+        ValueError: If `file` contains an invalid `.mlxfn` payload.
 
     """
-    abs_path = os.path.abspath(file)
-    if not os.path.exists(abs_path):
-        raise FileNotFoundError(f"Exported function file not found: {file}")
-
-    with open(abs_path, encoding="utf-8") as f:
-        data = json.load(f)
-    raw_meta: dict[str, str] = data.get("metadata", {})
-    meta: dict[str, str] = {str(k): str(v) for k, v in raw_meta.items()}
-    shapeless: bool = bool(data.get("shapeless", False))
-    trace_entries = data.get("trace_entries", [])
+    archive = raise_mlx_boundary(_load_archive_from_path(file))
 
     def _imported_runner(*args: ArrayInput, **kwargs: ArrayInput) -> tuple[array, ...]:
         """Execute the imported function and return a tuple of `array` outputs.
@@ -420,21 +961,18 @@ def import_function(
         """
         arr_args = tuple(a if isinstance(a, array) else array(a) for a in args)
         arr_kwargs = {k: (v if isinstance(v, array) else array(v)) for k, v in kwargs.items()}
-        if isinstance(trace_entries, list) and trace_entries:
-            arg_shapes = [list(a.shape) for a in arr_args]
-            for entry in trace_entries:
-                if isinstance(entry, dict) and (
-                    shapeless or entry.get("input_shapes") == arg_shapes
-                ):
-                    return _evaluate_trace_entry(entry, arr_args, arr_kwargs)
-            if not shapeless:
-                raise ValueError(
-                    f"Input shapes {arg_shapes} do not match any exported trace in {file}"
-                )
+        if archive.trace_entries:
+            arg_shapes = tuple(a.shape for a in arr_args)
+            for entry in archive.trace_entries:
+                if archive.shapeless or entry.input_shapes == arg_shapes:
+                    return _evaluate_trace_record(entry, arr_args, arr_kwargs)
+            return raise_mlx_boundary(
+                Err(ExportShapeMismatchFault(file=file, actual_shapes=arg_shapes))
+            )
         return arr_args
 
     if return_metadata:
-        return _imported_runner, meta
+        return _imported_runner, dict(archive.metadata)
     return _imported_runner
 
 
@@ -468,9 +1006,16 @@ def export_to_dot(file: str | IO[str], *args: ArrayInput, **kwargs: ArrayInput) 
 
 
 __all__ = [
+    "EXPORT_ARCHIVE_JSON_CODEC",
+    "EagerOutputRecord",
+    "ExportArchiveRecord",
     "ExportableFunction",
     "FunctionExporter",
     "ImportedFunction",
+    "TracedConstOutputSpec",
+    "TracedFunctionRecord",
+    "TracedNodeOutputSpec",
+    "TracedOutputSpec",
     "export_function",
     "export_to_dot",
     "exporter",

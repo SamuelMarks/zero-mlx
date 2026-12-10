@@ -6,6 +6,9 @@ from enum import Enum
 from typing import Union
 
 from ml_switcheroo_compiler.core.dtype import DType as SwitcherooDType
+from ml_switcheroo_ir.typeclasses import Err, Ok, Result
+
+from zero_mlx._errors import DTypeResolutionFault, ZeroMlxDomainError, raise_mlx_boundary
 
 
 class DType(Enum):
@@ -161,6 +164,56 @@ _CATEGORY_MAP: dict[str, frozenset[DType]] = {
 }
 
 
+def resolve_dtype_result(
+    dtype: DTypeInput,
+    default: DType = DType.float32,
+) -> Result[ZeroMlxDomainError, DType]:
+    """Resolve a dtype-like input value totally into `Result[ZeroMlxDomainError, DType]`.
+
+    Args:
+        dtype: Input dtype specification (DType, SwitcherooDType, str, Python type, or None).
+        default: Default `DType` to return when `dtype` is None.
+
+    Returns:
+        `Ok(DType)` on valid resolution, or `Err(DTypeResolutionFault)` on unknown dtype strings.
+
+    """
+    if dtype is None:
+        return Ok(default)
+    if isinstance(dtype, DType):
+        return Ok(dtype)
+    if isinstance(dtype, SwitcherooDType):
+        try:
+            return Ok(to_mlx_dtype(dtype))
+        except ValueError as exc:
+            return Err(DTypeResolutionFault(raw_input=dtype.value, reason=str(exc)))
+    if dtype is bool:
+        return Ok(DType.bool_)
+    if dtype is int:
+        return Ok(DType.int32)
+    if dtype is float:
+        return Ok(DType.float32)
+    if dtype is complex:
+        return Ok(DType.complex64)
+    if isinstance(dtype, DtypeCategory):
+        cat_defaults: dict[DtypeCategory, DType] = {
+            DtypeCategory.floating: DType.float32,
+            DtypeCategory.inexact: DType.float32,
+            DtypeCategory.complexfloating: DType.complex64,
+            DtypeCategory.unsignedinteger: DType.uint32,
+        }
+        return Ok(cat_defaults.get(dtype, DType.int32))
+
+    val: str = str(dtype)
+    val = val[len("mlx.core.") :] if val.startswith("mlx.core.") else val
+    if val in ("bool", "bool_"):
+        return Ok(DType.bool_)
+    try:
+        return Ok(DType(val))
+    except ValueError as exc:
+        return Err(DTypeResolutionFault(raw_input=val, reason=str(exc)))
+
+
 def resolve_dtype(dtype: DTypeInput, default: DType = DType.float32) -> DType:
     """Resolve a dtype-like input value into a concrete `DType` enum member.
 
@@ -175,34 +228,7 @@ def resolve_dtype(dtype: DTypeInput, default: DType = DType.float32) -> DType:
         ValueError: If the input string or category cannot be resolved to a concrete `DType`.
 
     """
-    if dtype is None:
-        return default
-    if isinstance(dtype, DType):
-        return dtype
-    if isinstance(dtype, SwitcherooDType):
-        return to_mlx_dtype(dtype)
-    if dtype is bool:
-        return DType.bool_
-    if dtype is int:
-        return DType.int32
-    if dtype is float:
-        return DType.float32
-    if dtype is complex:
-        return DType.complex64
-    if isinstance(dtype, DtypeCategory):
-        cat_defaults: dict[DtypeCategory, DType] = {
-            DtypeCategory.floating: DType.float32,
-            DtypeCategory.inexact: DType.float32,
-            DtypeCategory.complexfloating: DType.complex64,
-            DtypeCategory.unsignedinteger: DType.uint32,
-        }
-        return cat_defaults.get(dtype, DType.int32)
-
-    val: str = str(dtype)
-    val = val[len("mlx.core.") :] if val.startswith("mlx.core.") else val
-    if val in ("bool", "bool_"):
-        return DType.bool_
-    return DType(val)
+    return raise_mlx_boundary(resolve_dtype_result(dtype, default=default))
 
 
 def to_switcheroo_dtype(dtype: DTypeInput) -> SwitcherooDType:

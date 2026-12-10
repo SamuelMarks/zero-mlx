@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
+from zero_mlx._narrow import array_from_pytree_leaf
 from zero_mlx._types import ArrayInput, DTypeLike, PyTree
 from zero_mlx.array import array
 from zero_mlx.distributed import Group
@@ -165,7 +166,7 @@ def value_and_grad(model: Module, fn: LossCallable) -> ValueAndGradCallable:
                 Gradient `array` matching `leaf`.
 
             """
-            orig_param: array = leaf if isinstance(leaf, array) else array(leaf)
+            orig_param: array = array_from_pytree_leaf(leaf, op_name="nn.value_and_grad")
 
             def _loss_for_param(perturbed: array) -> array:
                 """Evaluate loss with `path` set to `perturbed`.

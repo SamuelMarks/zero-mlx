@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Callable, Iterator, Protocol, Sequence, Union, runtime_checkable
 
+from zero_mlx._narrow import array_from_pytree_leaf
 from zero_mlx._types import ArrayInput, DTypeLike, PyTree
 from zero_mlx.array import array
 from zero_mlx.utils import tree_flatten
@@ -776,7 +777,7 @@ class Module:
                     if isinstance(sub_curr, Module) and isinstance(sub_v, dict):
                         sub_curr.update(sub_v, strict=strict)
                     else:
-                        new_dict[sub_k] = sub_v if isinstance(sub_v, array) else array(sub_v)
+                        new_dict[sub_k] = array_from_pytree_leaf(sub_v, op_name="Module.update")
                 state[k] = new_dict
             elif isinstance(v, (list, tuple)) and isinstance(curr, list):
                 for idx, item_v in enumerate(v):
@@ -784,9 +785,9 @@ class Module:
                     if isinstance(sub_item, Module) and isinstance(item_v, dict):
                         sub_item.update(item_v, strict=strict)
                     else:
-                        curr[idx] = item_v if isinstance(item_v, array) else array(item_v)
+                        curr[idx] = array_from_pytree_leaf(item_v, op_name="Module.update")
             else:
-                v_arr = v if isinstance(v, array) else array(v)
+                v_arr = array_from_pytree_leaf(v, op_name="Module.update")
                 state[k] = v_arr
         return self
 

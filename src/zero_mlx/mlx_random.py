@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import math
 
+from ml_switcheroo_compiler.core.tensor import Tensor
 import ml_switcheroo_compiler.ops as sops
-import ml_switcheroo_compiler.ops.shape.frontend as sf
+import ml_switcheroo_compiler.ops.shape.api as sf
 import ml_switcheroo_compiler.ops.shape.indexing as ix
 import ml_switcheroo_compiler.random as mrand
 
@@ -54,7 +55,7 @@ def _normalize_shape(shape: ShapeLike | None) -> tuple[int, ...]:
     return tuple(int(s) for s in shape)
 
 
-def _get_key_tensor(key_in: array | PRNGKey | int | None = None) -> sops.Tensor:
+def _get_key_tensor(key_in: array | PRNGKey | int | None = None) -> Tensor:
     """Resolve an optional key argument into a compiler PRNG key `Tensor`.
 
     Args:

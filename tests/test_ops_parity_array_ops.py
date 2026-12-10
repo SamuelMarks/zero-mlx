@@ -1845,3 +1845,78 @@ def test_UpdateSlice_parity() -> None:
             np.ones((1, 2), dtype=np.float32),
         ],
     )
+
+
+def test_Broadcast_parity() -> None:
+    """Test parity for Broadcast."""
+    check_parity(
+        "Broadcast",
+        lambda: [np.random.randn(2, 3).astype(np.float32)],
+    )
+
+
+def test_BroadcastArrays_parity() -> None:
+    """Test parity for BroadcastArrays."""
+    check_parity(
+        "BroadcastArrays",
+        lambda: [
+            np.random.randn(2, 1).astype(np.float32),
+            np.random.randn(1, 3).astype(np.float32),
+        ],
+    )
+
+
+def test_BroadcastToRank_parity() -> None:
+    """Test parity for BroadcastToRank."""
+    check_parity(
+        "BroadcastToRank",
+        lambda: [np.random.randn(2, 3).astype(np.float32)],
+    )
+
+
+def test_BroadcastedIota_parity() -> None:
+    """Test parity for BroadcastedIota."""
+    check_parity(
+        "BroadcastedIota",
+        lambda: [np.random.randn(2, 3).astype(np.float32)],
+    )
+
+
+def test_ForeignCall_parity() -> None:
+    """Test parity for ForeignCall."""
+    check_parity(
+        "ForeignCall",
+        lambda: [np.random.randn(2, 3).astype(np.float32)],
+    )
+
+
+def test_HierarchicalCopyAllReduce_parity() -> None:
+    """Test parity for HierarchicalCopyAllReduce."""
+    check_parity(
+        "HierarchicalCopyAllReduce",
+        lambda: [np.random.randn(2, 3).astype(np.float32)],
+    )
+
+
+def test_NcclAllReduce_parity() -> None:
+    """Test parity for NcclAllReduce."""
+    check_parity(
+        "NcclAllReduce",
+        lambda: [np.random.randn(2, 3).astype(np.float32)],
+    )
+
+
+def test_Recv_parity() -> None:
+    """Test parity for Recv."""
+    check_parity(
+        "Recv",
+        lambda: [np.random.randn(2, 3).astype(np.float32)],
+    )
+
+
+def test_Send_parity() -> None:
+    """Test parity for Send."""
+    check_parity(
+        "Send",
+        lambda: [np.random.randn(2, 3).astype(np.float32)],
+    )

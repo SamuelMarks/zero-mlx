@@ -75,7 +75,7 @@ def _update_1d_list(
     """
     n: int = len(data)
     result: list[Scalar] = list(data)
-    for idx, u_val in zip(indices, updates):
+    for idx, u_val in zip(indices, updates, strict=False):
         norm_idx: int = idx if idx >= 0 else n + idx
         result[norm_idx] = _apply_scalar_op(result[norm_idx], u_val, op_name)
     return result

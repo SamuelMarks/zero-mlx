@@ -6,6 +6,7 @@ from typing import Sequence
 
 import ml_switcheroo_compiler.ops as sops
 
+from zero_mlx._narrow import array_from_op_value
 from zero_mlx.array import array
 from zero_mlx.dtypes import float32, int32
 from zero_mlx.nn.base import Module
@@ -152,7 +153,9 @@ class Upsample(Module):
                     raise ValueError(
                         f"scale_factor length {len(self.scale_factor)} does not match spatial dims {len(spatial_shape)}"
                     )
-                target_size = tuple(int(s * f) for s, f in zip(spatial_shape, self.scale_factor))
+                target_size = tuple(
+                    int(s * f) for s, f in zip(spatial_shape, self.scale_factor, strict=False)
+                )
             else:
                 target_size = tuple(int(s * float(self.scale_factor)) for s in spatial_shape)
         else:
@@ -160,7 +163,7 @@ class Upsample(Module):
 
         if self.mode == "nearest" and len(target_size) == 2:
             out = sops.resize_nearest(x._tensor, size=target_size, align_corners=self.align_corners)
-            return array(out, dtype=x.dtype)
+            return array_from_op_value(out, dtype=x.dtype, op_name="Upsample")
 
         res = x
         for sp_idx, n_out in enumerate(target_size):

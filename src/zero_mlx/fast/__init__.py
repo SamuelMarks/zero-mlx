@@ -285,7 +285,7 @@ def _make_kernel_runner(name: str) -> KernelCallable:
         fill = 0.0 if init_value is None else init_value
         return [
             mx.full(shp, fill, dtype=resolve_dtype(dt, default=float32), stream=stream)
-            for shp, dt in zip(output_shapes, output_dtypes)
+            for shp, dt in zip(output_shapes, output_dtypes, strict=False)
         ]
 
     return _runner

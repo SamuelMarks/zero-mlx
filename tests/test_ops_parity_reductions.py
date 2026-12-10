@@ -648,3 +648,11 @@ def test_Quantile_parity() -> None:
         "Quantile",
         lambda: [np.random.randn(2, 3).astype(np.float32), 0.5],
     )
+
+
+def test_Reduce_parity() -> None:
+    """Test parity for Reduce."""
+    check_parity(
+        "Reduce",
+        lambda: [np.random.randn(2, 3).astype(np.float32)],
+    )

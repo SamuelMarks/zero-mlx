@@ -7,7 +7,7 @@ name = "zero-mlx"
 version = "0.1.0"
 description = "Zero-dependency pure Python implementation of the MLX API surface."
 authors = [{ name = "Samuel Marks" }]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dynamic = ["dependencies", "optional-dependencies"]
 
 [tool.hatch.metadata]
@@ -21,7 +21,7 @@ test = ["requirements-test.txt"]
 cuda = ["requirements-cuda.txt"]
 
 [tool.ruff]
-target-version = "py39"
+target-version = "py310"
 line-length = 100
 
 [tool.ruff.lint]
@@ -61,7 +61,7 @@ show_missing = true
 exclude_lines = [
     "if TYPE_CHECKING:",
     "if __name__ == .__main__.:",
-    "\\.\\.\\.",
+    "^\\s*\\.\\.\\.\\s*$",
 ]
 
 [tool.mypy]
@@ -82,4 +82,8 @@ extra_checks = true
 ignore_missing_imports = true
 follow_imports = "silent"
 mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = ["zero_mlx.array"]
+disable_error_code = ["override"]
 

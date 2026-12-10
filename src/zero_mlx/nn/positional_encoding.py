@@ -96,6 +96,8 @@ class RoPE(Module):
         traditional: bool = False,
         base: float = 10000.0,
         scale: float = 1.0,
+        freqs: array | None = None,
+        partial_rotary_factor: float | None = None,
     ) -> None:
         """Initialize `RoPE`.
 
@@ -104,13 +106,24 @@ class RoPE(Module):
             traditional: Whether to rotate consecutive pairs rather than first/second halves.
             base: Exponential frequency base.
             scale: Position scaling factor.
+            freqs: Optional explicit wavelength array of shape `(rot_dims // 2,)` overriding `base`.
+            partial_rotary_factor: Optional fraction in `(0, 1]` of `dims` to rotate.
+
+        Raises:
+            ValueError: If `partial_rotary_factor` is not in `(0, 1]`.
 
         """
         super().__init__()
+        if partial_rotary_factor is not None and (
+            partial_rotary_factor <= 0.0 or partial_rotary_factor > 1.0
+        ):
+            raise ValueError("partial_rotary_factor must be in (0, 1]")
         self.dims: int = dims
         self.traditional: bool = traditional
         self.base: float = base
         self.scale: float = scale
+        self._freqs: array | None = freqs
+        self.partial_rotary_factor: float | None = partial_rotary_factor
 
     def __call__(self, x: array, offset: int = 0) -> array:
         """Apply Rotary Positional Encoding to `x`.
@@ -123,18 +136,30 @@ class RoPE(Module):
             Rotated `array` of shape `x.shape`.
 
         """
+        raw_rot_dims: int = (
+            int(self.dims * self.partial_rotary_factor)
+            if self.partial_rotary_factor is not None
+            else self.dims
+        )
+        half: int = raw_rot_dims // 2
+        rot_dims: int = half * 2
+        if rot_dims == 0:
+            return x
         seq_len = x.shape[-2]
         position = mx.arange(offset, offset + seq_len, dtype=float32) * self.scale
-        div_term = mx.exp(
-            mx.arange(0, self.dims, 2, dtype=float32) * (-math.log(self.base) / float(self.dims))
-        )
+        if self._freqs is not None:
+            div_term = (1.0 / self._freqs.astype(float32).reshape(-1))[:half]
+        else:
+            div_term = mx.exp(
+                mx.arange(0, rot_dims, 2, dtype=float32) * (-math.log(self.base) / float(rot_dims))
+            )
         pe = mx.matmul(mx.expand_dims(position, axis=1), mx.expand_dims(div_term, axis=0))
 
         sin_pe = mx.sin(pe)
         cos_pe = mx.cos(pe)
 
-        x_rot = x[..., : self.dims]
-        x_pass = x[..., self.dims :] if self.dims < x.shape[-1] else None
+        x_rot = x[..., :rot_dims]
+        x_pass = x[..., rot_dims:] if rot_dims < x.shape[-1] else None
 
         if self.traditional:
             x_r = x_rot[..., 0::2]
@@ -146,7 +171,6 @@ class RoPE(Module):
             )
             out = mx.reshape(out, x_rot.shape)
         else:
-            half = self.dims // 2
             x1 = x_rot[..., :half]
             x2 = x_rot[..., half:]
             out_1 = mx.subtract(mx.multiply(x1, cos_pe), mx.multiply(x2, sin_pe))

@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import math
-import types
-from typing import TYPE_CHECKING, Sequence
-
-import ml_switcheroo_compiler as ml_switcheroo
-from ml_switcheroo_compiler.core.dtype import DType as CDType
-import ml_switcheroo_compiler.ops as sops
-import ml_switcheroo_compiler.ops.shape.frontend as sf
 import struct
+import types
+from typing import TYPE_CHECKING, Sequence, TypeVar
+
+from ml_switcheroo_compiler.core.dtype import DType as CDType
+from ml_switcheroo_compiler.core.shape import OpValue
+from ml_switcheroo_compiler.core.tensor import Tensor
+import ml_switcheroo_compiler.ops as sops
+import ml_switcheroo_compiler.ops.shape.api as sf
+
+from zero_mlx._narrow import array_from_op_value, require_tensor, static_shape_tuple
+
+_EqT = TypeVar("_EqT")
 
 if TYPE_CHECKING:
     from zero_mlx.array_iterator import ArrayIterator
@@ -25,6 +30,7 @@ from zero_mlx._types import (
     DTypeLike,
     IndexLike,
     MlxArrayConvertible,
+    NestedArraySequence,
     NestedSequence,
     Scalar,
     StreamOrDevice,
@@ -38,7 +44,9 @@ from zero_mlx.dtypes import (
 )
 
 
-def _infer_scalar_or_seq_dtype(val: Scalar | NestedSequence | array | ArrayProtocol) -> DType:
+def _infer_scalar_or_seq_dtype(
+    val: Scalar | NestedSequence | NestedArraySequence | array | ArrayProtocol,
+) -> DType:
     """Infer the default MLX `DType` for a Python scalar, nested sequence, or `array`.
 
     Args:
@@ -76,7 +84,7 @@ def _infer_scalar_or_seq_dtype(val: Scalar | NestedSequence | array | ArrayProto
 
 
 def _unwrap_nested_arrays(
-    val: Scalar | NestedSequence | array | ArrayProtocol,
+    val: Scalar | NestedSequence | NestedArraySequence | array | ArrayProtocol,
 ) -> Scalar | list[Scalar | NestedSequence]:
     """Recursively convert any nested `zero_mlx.array` elements inside sequences to Python lists/scalars.
 
@@ -106,9 +114,9 @@ def _unwrap_nested_arrays(
 
 
 def _to_tensor(
-    x: ArrayInput | ml_switcheroo.Tensor,
+    x: ArrayInput | Tensor,
     dtype: DTypeLike = None,
-) -> tuple[ml_switcheroo.Tensor, DType]:
+) -> tuple[Tensor, DType]:
     """Convert an `ArrayInput` or `Tensor` into a `(Tensor, DType)` pair.
 
     Args:
@@ -130,7 +138,7 @@ def _to_tensor(
             else (x._tensor, target_dt)
         )
 
-    if isinstance(x, ml_switcheroo.Tensor):
+    if isinstance(x, Tensor):
         inferred_mlx: DType = to_mlx_dtype(x.dtype)
         default_dt = DType.float32 if inferred_mlx == DType.float64 else inferred_mlx
         target_dt = resolve_dtype(dtype, default=default_dt)
@@ -164,7 +172,7 @@ def _to_tensor(
     target_dt = resolve_dtype(dtype, default=inferred_dt)
     clean_data = _unwrap_nested_arrays(x)
     sw_dt: CDType = to_switcheroo_dtype(target_dt)
-    tensor: ml_switcheroo.Tensor = sops.array(clean_data, dtype=sw_dt)
+    tensor: Tensor = sops.array(clean_data, dtype=sw_dt)
     return tensor, target_dt
 
 
@@ -173,7 +181,7 @@ class array:
 
     def __init__(
         self,
-        data: ArrayInput | ml_switcheroo.Tensor,
+        data: ArrayInput | Tensor,
         dtype: DTypeLike = None,
     ) -> None:
         """Initialize an `array` from scalar, sequence, `array`, or compiler `Tensor`.
@@ -184,12 +192,10 @@ class array:
 
         """
         tensor, resolved_dt = _to_tensor(data, dtype=dtype)
-        self._tensor: ml_switcheroo.Tensor = tensor
+        self._tensor: Tensor = tensor
         self._original_dtype: DType = resolved_dt
 
-    def _coerce_other(
-        self, other: ArrayInput, allow_list: bool = False
-    ) -> tuple[ml_switcheroo.Tensor, DType]:
+    def _coerce_other(self, other: ArrayInput, allow_list: bool = False) -> tuple[Tensor, DType]:
         """Convert a binary operand into a `(Tensor, DType)` pair.
 
         Args:
@@ -760,7 +766,7 @@ class array:
 
         """
         t_other, dt = self._coerce_other(other)
-        return array(sops.matmul(self._tensor, t_other), dtype=dt)
+        return array_from_op_value(sops.matmul(self._tensor, t_other), dtype=dt, op_name="matmul")
 
     def __imatmul__(self, other: ArrayInput) -> array:
         """Compute in-place matrix multiplication `self @= other`.
@@ -826,7 +832,7 @@ class array:
         t_other, _ = self._coerce_other(other)
         return array(self._tensor >= t_other, dtype=DType.bool_)
 
-    def __eq__(self, other: object) -> array:  # type: ignore[override]
+    def __eq__(self, other: _EqT) -> array:
         """Compute element-wise equality `self == other`.
 
         Args:
@@ -843,7 +849,7 @@ class array:
             return array(self._tensor == t_other, dtype=DType.bool_)
         return array(False, dtype=DType.bool_)
 
-    def __ne__(self, other: object) -> array:  # type: ignore[override]
+    def __ne__(self, other: _EqT) -> array:
         """Compute element-wise inequality `self != other`.
 
         Args:
@@ -991,7 +997,7 @@ class array:
             axes_tuple = tuple(axis)
         tensor = self._tensor
         for a in reversed(sorted(axes_tuple)):
-            tensor = sf.squeeze(tensor, axis=a)
+            tensor = require_tensor(sf.squeeze(tensor, axis=a), op_name="squeeze")
         return array(tensor, dtype=self.dtype)
 
     def tolist(self) -> Scalar | list[Scalar | NestedSequence]:
@@ -1120,6 +1126,7 @@ class array:
 
         """
         self._check_large_index(idx)
+        idx_unwrapped: OpValue
         if isinstance(idx, list):
             idx_unwrapped = array(idx)._tensor
         elif isinstance(idx, array):
@@ -1220,7 +1227,7 @@ class array:
             Shape tuple.
 
         """
-        return tuple(int(d) for d in self._tensor.shape)
+        return static_shape_tuple(self._tensor.shape)
 
     @property
     def size(self) -> int:
@@ -2015,6 +2022,7 @@ class array:
         keepdims: bool = False,
         ddof: int = 0,
         *,
+        correction: int | None = None,
         stream: StreamOrDevice = None,
     ) -> array:
         """Return the standard deviation along `axis`.
@@ -2023,6 +2031,7 @@ class array:
             axis: Axis or axes to reduce over.
             keepdims: Whether to retain reduced dimensions.
             ddof: Delta degrees of freedom.
+            correction: Optional Array API degrees-of-freedom override for `ddof`.
             stream: Optional stream or device.
 
         Returns:
@@ -2031,7 +2040,14 @@ class array:
         """
         import zero_mlx.ops as _ops
 
-        return _ops.std(self, axis=axis, keepdims=keepdims, ddof=ddof, stream=stream)
+        return _ops.std(
+            self,
+            axis=axis,
+            keepdims=keepdims,
+            ddof=ddof,
+            correction=correction,
+            stream=stream,
+        )
 
     def sum(
         self,
@@ -2110,6 +2126,7 @@ class array:
         keepdims: bool = False,
         ddof: int = 0,
         *,
+        correction: int | None = None,
         stream: StreamOrDevice = None,
     ) -> array:
         """Return the variance along `axis`.
@@ -2118,6 +2135,7 @@ class array:
             axis: Axis or axes to reduce over.
             keepdims: Whether to retain reduced dimensions.
             ddof: Delta degrees of freedom.
+            correction: Optional Array API degrees-of-freedom override for `ddof`.
             stream: Optional stream or device.
 
         Returns:
@@ -2126,7 +2144,14 @@ class array:
         """
         import zero_mlx.ops as _ops
 
-        return _ops.var(self, axis=axis, keepdims=keepdims, ddof=ddof, stream=stream)
+        return _ops.var(
+            self,
+            axis=axis,
+            keepdims=keepdims,
+            ddof=ddof,
+            correction=correction,
+            stream=stream,
+        )
 
     def split(
         self,

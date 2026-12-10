@@ -442,3 +442,107 @@ def test_SparseSplit_parity() -> None:
 def test_SparseToDense_parity() -> None:
     """Test parity for SparseToDense."""
     check_parity("SparseToDense", lambda: [np.random.randn(2, 3).astype(np.float32)])
+
+
+def test_AdaptiveLogSoftmaxWithLoss_parity() -> None:
+    """Test parity for AdaptiveLogSoftmaxWithLoss."""
+    check_parity(
+        "AdaptiveLogSoftmaxWithLoss",
+        lambda: [np.random.randn(2, 3).astype(np.float32)],
+    )
+
+
+def test_CategoricalGeneralizedCrossEntropy_parity() -> None:
+    """Test parity for CategoricalGeneralizedCrossEntropy."""
+    check_parity(
+        "CategoricalGeneralizedCrossEntropy",
+        lambda: [np.random.randn(2, 3).astype(np.float32)],
+    )
+
+
+def test_CircleLoss_parity() -> None:
+    """Test parity for CircleLoss."""
+    check_parity(
+        "CircleLoss",
+        lambda: [np.random.randn(2, 3).astype(np.float32)],
+    )
+
+
+def test_CtcLoss_parity() -> None:
+    """Test parity for CtcLoss."""
+    check_parity(
+        "CtcLoss",
+        lambda: [np.random.randn(2, 3).astype(np.float32)],
+    )
+
+
+def test_HardSilu_parity() -> None:
+    """Test parity for HardSilu."""
+    check_parity(
+        "HardSilu",
+        lambda: [np.random.randn(2, 3).astype(np.float32)],
+    )
+
+
+def test_HardSwish_parity() -> None:
+    """Test parity for HardSwish."""
+    check_parity(
+        "HardSwish",
+        lambda: [np.random.randn(2, 3).astype(np.float32)],
+    )
+
+
+def test_InTopK_parity() -> None:
+    """Test parity for InTopK."""
+    check_parity(
+        "InTopK",
+        lambda: [np.random.randn(2, 3).astype(np.float32)],
+    )
+
+
+def test_LogPoissonLoss_parity() -> None:
+    """Test parity for LogPoissonLoss."""
+    check_parity(
+        "LogPoissonLoss",
+        lambda: [np.random.randn(2, 3).astype(np.float32)],
+    )
+
+
+def test_OneHot_parity() -> None:
+    """Test parity for OneHot."""
+    check_parity(
+        "OneHot",
+        lambda: [np.array([0, 2, 1], dtype=np.int32)],
+    )
+
+
+def test_Rrelu_parity() -> None:
+    """Test parity for Rrelu."""
+    check_parity(
+        "Rrelu",
+        lambda: [np.abs(np.random.randn(2, 3).astype(np.float32)) + 0.1],
+    )
+
+
+def test_Sigmoid_parity() -> None:
+    """Test parity for Sigmoid."""
+    check_parity(
+        "Sigmoid",
+        lambda: [np.random.randn(2, 3).astype(np.float32)],
+    )
+
+
+def test_Softmax_parity() -> None:
+    """Test parity for Softmax."""
+    check_parity(
+        "Softmax",
+        lambda: [np.random.randn(2, 3).astype(np.float32)],
+    )
+
+
+def test_Squareplus_parity() -> None:
+    """Test parity for Squareplus."""
+    check_parity(
+        "Squareplus",
+        lambda: [np.random.randn(2, 3).astype(np.float32)],
+    )

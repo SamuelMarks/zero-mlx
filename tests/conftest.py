@@ -12,12 +12,14 @@ import pytest
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../src")))
 
 from ml_switcheroo_compiler.backends.registry import get_active_backend
-from ml_switcheroo_compiler.interpreter.evaluator import EvalValue, evaluate_graph
+from ml_switcheroo_compiler.interpreter.environment import InterpreterValue, as_eval_value
+from ml_switcheroo_compiler.interpreter.evaluator import evaluate_graph
 import ml_switcheroo_compiler.tracing as tracing
 from ml_switcheroo_compiler.tracing.tracer import ProxyTensor, _tracer as _tape
 from ml_switcheroo_ir import LogicalGraph, LogicalNode
 
 import zero_mlx
+from zero_mlx._narrow import array_from_interpreter_value, array_from_op_value
 from zero_mlx._types import ArrayInput, DTypeLike, Scalar
 from zero_mlx.array import array
 import zero_mlx.convolutions as z_conv
@@ -86,6 +88,25 @@ class VariadicOpCallable(Protocol):
         """
 
 
+def _parity_to_array(val: ParityResult) -> array:
+    """Convert a `ParityResult` into a `zero_mlx.array`.
+
+    Args:
+        val: Candidate parity result value.
+
+    Returns:
+        Coerced `zero_mlx.array` instance.
+
+    """
+    if isinstance(val, array):
+        return val
+    if val is None:
+        return zero_mlx.array(0.0)
+    if isinstance(val, (tuple, list)):
+        return zero_mlx.array(list(val))
+    return zero_mlx.array(val)
+
+
 class _TestTestingNamespace:
     """Assertion helper namespace (`np.testing`) for parity tests."""
 
@@ -105,8 +126,8 @@ class _TestTestingNamespace:
             atol: Absolute tolerance.
 
         """
-        a_arr = actual if isinstance(actual, array) else zero_mlx.array(actual)
-        d_arr = desired if isinstance(desired, array) else zero_mlx.array(desired)
+        a_arr = _parity_to_array(actual)
+        d_arr = _parity_to_array(desired)
         assert_allclose_mlx(a_arr, d_arr, rtol=rtol, atol=atol)
 
 
@@ -1010,7 +1031,7 @@ def assert_allclose_mlx(
     """
     if isinstance(z_res, (tuple, list)) and isinstance(m_res, (tuple, list)):
         assert len(z_res) == len(m_res)
-        for z_item, m_item in zip(z_res, m_res):
+        for z_item, m_item in zip(z_res, m_res, strict=False):
             assert_allclose_mlx(z_item, m_item, rtol=rtol, atol=atol)
         return
 
@@ -1020,7 +1041,7 @@ def assert_allclose_mlx(
     flat_z = _flatten_scalars(z_res)
     flat_m = _flatten_scalars(m_res)
     assert len(flat_z) == len(flat_m)
-    for a_val, b_val in zip(flat_z, flat_m):
+    for a_val, b_val in zip(flat_z, flat_m, strict=False):
         if isinstance(a_val, complex) or isinstance(b_val, complex):
             ca = complex(a_val)
             cb = complex(b_val)
@@ -1083,7 +1104,8 @@ def _has_unevaluated_proxy_or_shape_mismatch(
         if len(eager_res) != len(traced_res):
             return True
         return any(
-            _has_unevaluated_proxy_or_shape_mismatch(e, t) for e, t in zip(eager_res, traced_res)
+            _has_unevaluated_proxy_or_shape_mismatch(e, t)
+            for e, t in zip(eager_res, traced_res, strict=False)
         )
     return type(eager_res) is not type(traced_res)
 
@@ -1117,12 +1139,12 @@ def _evaluate_via_ir_graph(
     ):
         return eager_res
     input_ids: list[str] = []
-    env_inputs: dict[str, EvalValue] = {}
+    env_inputs: dict[str, InterpreterValue] = {}
     for idx, arg in enumerate(args):
         if isinstance(arg, array):
             node_id = f"in_{idx}"
             input_ids.append(node_id)
-            env_inputs[node_id] = arg._tensor.data
+            env_inputs[node_id] = as_eval_value(arg._tensor.data)
 
     node = LogicalNode(
         id="out_0",
@@ -1140,7 +1162,7 @@ def _evaluate_via_ir_graph(
         out_map = evaluate_graph(graph, env_inputs)
         raw_out = out_map["out_0"]
         if isinstance(eager_res, array):
-            cand = zero_mlx.array(raw_out, dtype=eager_res.dtype)
+            cand = array_from_interpreter_value(raw_out, dtype=eager_res.dtype)
             _ = _flatten_scalars(cand)
             if cand.shape == eager_res.shape:
                 return cand
@@ -1177,7 +1199,7 @@ def check_parity(
         b_args = [a._tensor.data if isinstance(a, array) else a for a in z_args]
         try:
             raw_eager = backend.execute_op(op_name, *b_args, **kwargs)
-            cand_eager = zero_mlx.array(raw_eager)
+            cand_eager = array_from_op_value(raw_eager)
             _ = _flatten_scalars(cand_eager)
             eager_arr: ParityResult = cand_eager
         except Exception:

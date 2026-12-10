@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check API parity of zero_mlx against mlx_api_snapshot.json and ml-ecosystem-snapshots v0.0.5."""
+"""Check API parity of zero_mlx against mlx_api_snapshot.json and ml-ecosystem-snapshots v0.0.9."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import sys
 from typing import Sequence
 
 from ml_ecosystem_snapshots.cli.resolver import resolve_snapshot_path
+from ml_switcheroo_ir.typeclasses import Ok
 
 NL: str = chr(10)
 CR: str = chr(13)
@@ -45,27 +46,48 @@ def parse_defs(filepath: str, zero_api: set[str]) -> None:
                     zero_api.add(bound_name)
 
 
-def _load_ecosystem_v005_apis(
+def _resolve_ecosystem_candidates(
     ecosystem_path: str | None = None,
-) -> dict[str, tuple[str, dict[str, str]]]:
-    """Load additional API definitions from ml-ecosystem-snapshots v0.0.5 if available.
+    snapshot_name: str = "mlx_v0.32.5",
+) -> list[str]:
+    """Resolve candidate paths for `mlx_v0.32.5.json` using `Result`-returning `resolve_snapshot_path`.
 
     Args:
-        ecosystem_path: Optional explicit path to `mlx_v0.32.4.json`.
+        ecosystem_path: Optional explicit path override.
+        snapshot_name: Snapshot identifier to query via `resolve_snapshot_path`.
+
+    Returns:
+        Ordered list of candidate snapshot file paths.
+
+    """
+    if ecosystem_path is not None:
+        return [ecosystem_path]
+    resolved_res = resolve_snapshot_path(snapshot_name)
+    candidates: list[str] = []
+    if isinstance(resolved_res, Ok):
+        candidates.append(resolved_res.value)
+    candidates.extend(
+        [
+            os.path.expanduser(f"~/.cache/ml_ecosystem_snapshots/snapshots/{snapshot_name}.json"),
+            os.path.expanduser(f"~/.cache/ml_ecosystem_snapshots/{snapshot_name}.json"),
+        ]
+    )
+    return candidates
+
+
+def _load_ecosystem_v009_apis(
+    ecosystem_path: str | None = None,
+) -> dict[str, tuple[str, dict[str, str]]]:
+    """Load additional API definitions from ml-ecosystem-snapshots v0.0.9 if available.
+
+    Args:
+        ecosystem_path: Optional explicit path to `mlx_v0.32.5.json`.
 
     Returns:
         Mapping from symbol name to `(full_api_path, metadata_dict)`.
 
     """
-    candidates: list[str] = (
-        [ecosystem_path]
-        if ecosystem_path is not None
-        else [
-            resolve_snapshot_path("mlx_v0.32.4"),
-            os.path.expanduser("~/.cache/ml_ecosystem_snapshots/snapshots/mlx_v0.32.4.json"),
-            os.path.expanduser("~/.cache/ml_ecosystem_snapshots/mlx_v0.32.4.json"),
-        ]
-    )
+    candidates: list[str] = _resolve_ecosystem_candidates(ecosystem_path)
 
     apis: dict[str, tuple[str, dict[str, str]]] = {}
     for path in candidates:
@@ -90,7 +112,8 @@ def _load_ecosystem_v005_apis(
     return apis
 
 
-_load_ecosystem_v004_apis = _load_ecosystem_v005_apis
+_load_ecosystem_v005_apis = _load_ecosystem_v009_apis
+_load_ecosystem_v004_apis = _load_ecosystem_v009_apis
 
 
 def check_parity(
@@ -124,7 +147,7 @@ def check_parity(
             if name not in mlx_apis:
                 mlx_apis[name] = (f"{mod_name}.{name}", info)
 
-    for name, val in _load_ecosystem_v005_apis(ecosystem_path).items():
+    for name, val in _load_ecosystem_v009_apis(ecosystem_path).items():
         if name not in mlx_apis:
             mlx_apis[name] = val
 

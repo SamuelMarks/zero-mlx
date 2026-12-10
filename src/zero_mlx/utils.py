@@ -379,11 +379,11 @@ def tree_merge(
     if isinstance(tree_a, list) and isinstance(tree_b, list):
         if len(tree_a) != len(tree_b):
             raise ValueError("Cannot merge lists of different lengths")
-        return [tree_merge(a, b, merge_fn) for a, b in zip(tree_a, tree_b)]
+        return [tree_merge(a, b, merge_fn) for a, b in zip(tree_a, tree_b, strict=False)]
     if isinstance(tree_a, tuple) and isinstance(tree_b, tuple):
         if len(tree_a) != len(tree_b):
             raise ValueError("Cannot merge tuples of different lengths")
-        return tuple(tree_merge(a, b, merge_fn) for a, b in zip(tree_a, tree_b))
+        return tuple(tree_merge(a, b, merge_fn) for a, b in zip(tree_a, tree_b, strict=False))
     if merge_fn is not None:
         return merge_fn(tree_a, tree_b)
     return tree_b

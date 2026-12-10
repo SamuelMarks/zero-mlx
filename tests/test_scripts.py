@@ -127,7 +127,7 @@ def test_lint_typing(tmp_path: pathlib.Path) -> None:
             "from __future__ import annotations",
             "class A:",
             '    """Doc."""',
-            "    def __eq__(self, other: object) -> bool:",
+            "    def __eq__(self, other: int) -> bool:",
             '        """Doc."""',
             "        return True",
             "    def fn(self, x: int, *args: int, **kwargs: int) -> int:",
@@ -150,6 +150,7 @@ def test_lint_typing(tmp_path: pathlib.Path) -> None:
     bad_file = sub_dir / "bad_typing.py"
     p_nc = "pragma: " + "no cover"
     r_nq = "ruff: " + "noqa"
+    t_ig = "type: " + "ignore"
     _write_lines(
         bad_file,
         [
@@ -158,7 +159,7 @@ def test_lint_typing(tmp_path: pathlib.Path) -> None:
             "from typing import Any, cast",
             "import typing",
             f"x: Any = 1  # {p_nc}",
-            "y: typing.Any = 2",
+            f"y: typing.Any = 2  # {t_ig}",
             "Any = int",
             "def untyped(a, b: object):",
             '    getattr(a, "x")',
@@ -374,7 +375,7 @@ def test_generate_snapshot_and_parity(tmp_path: pathlib.Path) -> None:
     _write_lines(
         eco_file,
         [
-            '{"categories": {"array_api": [{"name": "add", "api_path": "mlx.core.add", "kind": "function", "params": [{"name": "a", "kind": "POSITIONAL_OR_KEYWORD"}], "aliases": ["mlx.core.missing_alias_xyz"], "docstring": ""}, {"name": "abs", "api_path": "mlx.core.abs", "kind": "function", "params": "bad_params_not_list", "docstring": "Doc"}, {"name": "bad_p", "api_path": "mlx.unknown.bad_p", "kind": "function", "params": [{"name": "a"}, "bad_param"], "docstring": ""}, {"name": "no_dot", "api_path": "nodot"}, {"name": "missing_sym", "api_path": "mlx.core.missing_sym", "kind": "function", "params": "not_a_list", "docstring": "Doc"}]}}'
+            '{"categories": {"array_api": [{"name": "add", "api_path": "mlx.core.add", "kind": "function", "params": [{"name": "a", "kind": "POSITIONAL_OR_KEYWORD"}], "aliases": ["mlx.core.abs", "mlx.core.missing_alias_xyz"], "docstring": ""}, {"name": "annotations", "api_path": "mlx.core.annotations", "kind": "function", "params": [], "docstring": "Doc"}, {"name": "abs", "api_path": "mlx.core.abs", "kind": "function", "params": "bad_params_not_list", "docstring": "Doc"}, {"name": "bad_p", "api_path": "mlx.unknown.bad_p", "kind": "function", "params": [{"name": "a"}, "bad_param"], "docstring": ""}, {"name": "no_dot", "api_path": "nodot"}, {"name": "missing_sym", "api_path": "mlx.core.missing_sym", "kind": "function", "params": "not_a_list", "docstring": "Doc"}]}}'
         ],
     )
     out_snap = tmp_path / "snap.json"
@@ -389,6 +390,9 @@ def test_generate_snapshot_and_parity(tmp_path: pathlib.Path) -> None:
         == {}
     )
     assert gsnap.load_cached_ecosystem_snapshot(cache_path=None) is not None
+    assert len(gsnap._resolve_snapshot_candidates(snapshot_name="missing_mlx_snap")) == 2
+    assert len(cap._resolve_ecosystem_candidates(snapshot_name="missing_mlx_snap")) == 2
+    assert len(cas.resolve_ecosystem_v009_path(snapshot_name="missing_mlx_snap")) == 2
 
     assert cap.check_parity(snapshot_path=str(tmp_path / "nonexistent.json")) is False
     assert cap.main([]) == 0
@@ -446,6 +450,7 @@ def test_generate_snapshot_and_parity(tmp_path: pathlib.Path) -> None:
         cas.main([str(tmp_path / "nonexistent.json")])
 
     import importlib.util
+    import types
     import zero_mlx as z_mlx_mod
     from ml_switcheroo_ir.schema.ghost import GhostParam, GhostRef, ParameterKind
 
@@ -466,37 +471,83 @@ def test_generate_snapshot_and_parity(tmp_path: pathlib.Path) -> None:
         == 2
     )
 
-    fake_mod_path = tmp_path / "fake_mlx_mod.py"
+    fake_pkg = tmp_path / "fake_pkg"
+    fake_sub = fake_pkg / "sub"
+    fake_sub.mkdir(parents=True)
+    _write_lines(
+        fake_pkg / "__init__.py",
+        [
+            '"""Fake top package."""',
+            "class RootBase:",
+            '    """Root base."""',
+            "    def __init__(self, root_arg: int) -> None:",
+            '        """Init."""',
+            "        self.root_attr = root_arg",
+        ],
+    )
+    _write_lines(
+        fake_pkg / "helper.py",
+        [
+            '"""Fake helper module."""',
+            "def _private_helper() -> int:",
+            '    """Private helper."""',
+            "    return 0",
+            "class HelperBase:",
+            '    """Helper base."""',
+            "    def __init__(self, helper_arg: int) -> None:",
+            '        """Init."""',
+            "        self.helper_attr = helper_arg",
+        ],
+    )
+    _write_lines(fake_sub / "__init__.py", ['"""Fake subpackage."""'])
+    fake_mod_path = fake_sub / "fake_mlx_mod.py"
     _write_lines(
         fake_mod_path,
         [
             '"""Fake module for testing verify_ghost_ref_signature."""',
-            "class DummyCls:",
+            "from .. import RootBase",
+            "from .. import helper",
+            "from ..helper import *",
+            "class Box:",
+            '    """Container."""',
+            "    alias = None",
+            "    (pair_a, pair_b) = (1, 2)",
+            "class DummyCls(helper.HelperBase, RootBase):",
             '    """Doc."""',
             "    existing_attr: int = 1",
             "    def __init__(self, typed_arg: int, untyped_arg) -> None:",
             '        """Doc."""',
             "        _ = (typed_arg, untyped_arg)",
+            "class InheritedCls(helper.HelperBase, RootBase):",
+            '    """Inherits init_params from HelperBase."""',
             "def dummy_fn(typed_arg: int, **kwargs: int) -> int:",
             '    """Doc."""',
             "    _ = kwargs",
             "    return typed_arg",
+            "Box.alias = dummy_fn",
+            "fn_alias = dummy_fn",
             "def undoc_fn(untyped_arg) -> None:",
             "    _ = untyped_arg",
         ],
     )
-    spec_f = importlib.util.spec_from_file_location("fake_mlx_mod", str(fake_mod_path))
-    assert spec_f is not None and spec_f.loader is not None
-    fake_mod = importlib.util.module_from_spec(spec_f)
-    spec_f.loader.exec_module(fake_mod)
+    fake_mod = types.ModuleType("fake_pkg.sub.fake_mlx_mod")
+    fake_mod.__file__ = str(fake_mod_path)
+    mem_mod = types.ModuleType("in_memory_mod")
+    mem_mod.__file__ = None
 
     assert (
         cas.verify_class_members(
-            {"mlx.core": fake_mod},
+            {"mlx.core": fake_mod, "mlx.mem": mem_mod},
             {
                 ("mlx.missing", "X"): ("a",),
+                ("mlx.mem", "X"): ("a",),
                 ("mlx.core", "MissingCls"): ("a",),
-                ("mlx.core", "DummyCls"): ("existing_attr", "missing_attr"),
+                ("mlx.core", "DummyCls"): (
+                    "existing_attr",
+                    "helper_attr",
+                    "root_attr",
+                    "missing_attr",
+                ),
             },
         )
         == 1
@@ -623,17 +674,23 @@ def test_compiler_completeness_and_matrix_and_badges(tmp_path: pathlib.Path) -> 
     finally:
         pathlib.Path("README.md").write_text(orig_readme, encoding="utf-8")
 
-    expected_wheels: tuple[str, ...] = (
-        "https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.5/ml_ecosystem_snapshots-0.0.5-py3-none-any.whl",
-        "https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.4/ml_switcheroo_ir-0.0.4-py3-none-any.whl",
-        "https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.1/ml_switcheroo_compiler-0.0.1-py3-none-any.whl",
+    runtime_wheels: tuple[str, ...] = (
+        "https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.9/ml_switcheroo_ir-0.0.9-py3-none-any.whl",
+        "https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.4/ml_switcheroo_compiler-0.0.4-py3-none-any.whl",
     )
+    snapshots_wheel: str = "https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl"
+    req_runtime_text = pathlib.Path("requirements.txt").read_text(encoding="utf-8")
+    for wheel_url in runtime_wheels:
+        assert wheel_url in req_runtime_text
+    assert "ml-ecosystem-snapshots" not in req_runtime_text
+    assert "ml_switcheroo-0.0.6" not in req_runtime_text
+
     for cfg_path in (
-        "requirements.txt",
         "requirements-test.txt",
         "setup_dev_env.sh",
         ".github/workflows/ci.yml",
     ):
         cfg_text = pathlib.Path(cfg_path).read_text(encoding="utf-8")
-        for wheel_url in expected_wheels:
+        for wheel_url in (*runtime_wheels, snapshots_wheel):
             assert wheel_url in cfg_text
+        assert "ml_switcheroo-0.0.6" not in cfg_text

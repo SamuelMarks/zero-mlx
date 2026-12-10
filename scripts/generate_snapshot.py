@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Snapshot generator grounded in ml-switcheroo-ir GhostRef and ml-ecosystem-snapshots v0.0.5."""
+"""Snapshot generator grounded in ml-switcheroo-ir GhostRef and ml-ecosystem-snapshots v0.0.9."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from typing import Sequence
 from ml_ecosystem_snapshots.cli.resolver import resolve_snapshot_path
 from ml_ecosystem_snapshots.frameworks.mlx import collect_api
 from ml_switcheroo_ir.schema.ghost import GhostRef, SemanticTier
+from ml_switcheroo_ir.typeclasses import Ok
 
 
 def collect_ghost_snapshot(
@@ -47,27 +48,48 @@ def collect_ghost_snapshot(
     return categories
 
 
+def _resolve_snapshot_candidates(
+    cache_path: str | None = None,
+    snapshot_name: str = "mlx_v0.32.5",
+) -> list[str]:
+    """Resolve candidate paths for `mlx_v0.32.5.json` via `Result`-returning `resolve_snapshot_path`.
+
+    Args:
+        cache_path: Optional explicit path override.
+        snapshot_name: Snapshot identifier to query via `resolve_snapshot_path`.
+
+    Returns:
+        Ordered list of candidate snapshot file paths.
+
+    """
+    if cache_path is not None:
+        return [cache_path]
+    resolved = resolve_snapshot_path(snapshot_name)
+    candidates: list[str] = []
+    if isinstance(resolved, Ok):
+        candidates.append(resolved.value)
+    candidates.extend(
+        [
+            os.path.expanduser(f"~/.cache/ml_ecosystem_snapshots/snapshots/{snapshot_name}.json"),
+            os.path.expanduser(f"~/.cache/ml_ecosystem_snapshots/{snapshot_name}.json"),
+        ]
+    )
+    return candidates
+
+
 def load_cached_ecosystem_snapshot(
     cache_path: str | None = None,
 ) -> dict[str, dict[str, dict[str, str]]]:
-    """Load the ml-ecosystem-snapshots v0.0.5 MLX JSON and normalize to module map.
+    """Load the ml-ecosystem-snapshots v0.0.9 MLX JSON and normalize to module map.
 
     Args:
-        cache_path: Optional path to the `mlx_v0.32.4.json` file.
+        cache_path: Optional path to the `mlx_v0.32.5.json` file.
 
     Returns:
         Normalized module dictionary mapping `mlx.*` modules to symbol metadata.
 
     """
-    candidates: list[str] = (
-        [cache_path]
-        if cache_path is not None
-        else [
-            resolve_snapshot_path("mlx_v0.32.4"),
-            os.path.expanduser("~/.cache/ml_ecosystem_snapshots/snapshots/mlx_v0.32.4.json"),
-            os.path.expanduser("~/.cache/ml_ecosystem_snapshots/mlx_v0.32.4.json"),
-        ]
-    )
+    candidates: list[str] = _resolve_snapshot_candidates(cache_path)
 
     result: dict[str, dict[str, dict[str, str]]] = {}
     for path in candidates:

@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
 Scalar = Union[int, float, bool, complex]
 NestedSequence = Sequence[Union[Scalar, "NestedSequence"]]
+NestedArraySequence = Sequence[Union[Scalar, "array", "ArrayProtocol", "NestedArraySequence"]]
 ShapeLike = Union[int, Sequence[int], None]
 AxesLike = Union[int, Sequence[int], None]
 DTypeLike = DTypeInput
@@ -103,6 +104,7 @@ ArrayInput = Union[
     "array",
     Scalar,
     NestedSequence,
+    NestedArraySequence,
     MlxArrayConvertible,
     DLPackConvertible,
     ArrayProtocol,
@@ -147,6 +149,7 @@ __all__ = [
     "IndexLike",
     "LossReduction",
     "MlxArrayConvertible",
+    "NestedArraySequence",
     "NestedSequence",
     "PadMode",
     "ParameterTree",

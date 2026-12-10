@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from enum import Enum
 from types import TracebackType
-from typing import Union
+from typing import TypeVar, Union
 
 from ml_switcheroo_compiler.core.config import config
 from ml_switcheroo_compiler.core.device import Device as SwitcherooDevice
 from ml_switcheroo_compiler.core.device import DeviceType as SwitcherooDeviceType
+from ml_switcheroo_ir.typeclasses import Err, Ok, Result
+
+from zero_mlx._errors import DeviceResolutionFault, ZeroMlxDomainError, raise_mlx_boundary
+
+_EqT = TypeVar("_EqT")
 
 
 class DeviceType(Enum):
@@ -35,7 +40,7 @@ class DeviceType(Enum):
         """
         return f"DeviceType.{self.name}"
 
-    def __eq__(self, other: object) -> bool:
+    def __eq__(self, other: _EqT) -> bool:
         """Compare equality against another `DeviceType` or `Device`.
 
         Args:
@@ -65,6 +70,32 @@ cpu: DeviceType = DeviceType.cpu
 gpu: DeviceType = DeviceType.gpu
 
 
+def parse_device_spec_result(
+    type_spec: DeviceType | Device | str | int,
+    index: int = 0,
+) -> Result[ZeroMlxDomainError, tuple[DeviceType, int]]:
+    """Parse a device specification totally into `Result[ZeroMlxDomainError, tuple[DeviceType, int]]`.
+
+    Args:
+        type_spec: Device type (`DeviceType`, `Device`, string name, or unsupported integer).
+        index: Numeric device index when `type_spec` is not already a `Device`.
+
+    Returns:
+        `Ok((DeviceType, index))` on valid device specification, else `Err(DeviceResolutionFault)`.
+
+    """
+    if isinstance(type_spec, Device):
+        return Ok((type_spec.type, type_spec.index))
+    if isinstance(type_spec, DeviceType):
+        return Ok((type_spec, index))
+    if isinstance(type_spec, str):
+        clean = type_spec.lower()
+        if clean in ("cpu", "gpu"):
+            return Ok((DeviceType(clean), index))
+        return Err(DeviceResolutionFault(raw_input=type_spec, reason="expected 'cpu' or 'gpu'"))
+    return Err(DeviceResolutionFault(raw_input=str(type_spec), reason="unsupported device type"))
+
+
 class Device:
     """Representation of a specific compute device and index."""
 
@@ -83,21 +114,9 @@ class Device:
             ValueError: If `type` cannot be converted to a valid `DeviceType`.
 
         """
-        if isinstance(type, Device):
-            self._type: DeviceType = type.type
-            self.index: int = type.index
-        elif isinstance(type, DeviceType):
-            self._type = type
-            self.index = index
-        elif isinstance(type, str):
-            clean = type.lower()
-            if clean in ("cpu", "gpu"):
-                self._type = DeviceType(clean)
-                self.index = index
-            else:
-                raise ValueError(f"Invalid device type: {type}")
-        else:
-            raise ValueError(f"Invalid device type: {type}")
+        resolved_type, resolved_idx = raise_mlx_boundary(parse_device_spec_result(type, index))
+        self._type: DeviceType = resolved_type
+        self.index = resolved_idx
 
     @property
     def type(self) -> DeviceType:
@@ -119,7 +138,7 @@ class Device:
         """
         self._type = value
 
-    def __eq__(self, other: object) -> bool:
+    def __eq__(self, other: _EqT) -> bool:
         """Compare equality against another `Device` or `DeviceType`.
 
         Args:
@@ -228,7 +247,7 @@ class Stream:
         _ = (exc_type, exc_val, exc_tb)
         set_default_device(self.old_device)
 
-    def __eq__(self, other: object) -> bool:
+    def __eq__(self, other: _EqT) -> bool:
         """Compare two streams for equality.
 
         Args:

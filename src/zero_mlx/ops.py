@@ -6,11 +6,15 @@ import builtins
 import math
 from typing import Callable, Literal, Sequence
 
+from ml_switcheroo_compiler.core.dtype import DType as SwitcherooDType
+from ml_switcheroo_compiler.core.shape import OpValue
+from ml_switcheroo_compiler.core.tensor import Tensor
 import ml_switcheroo_compiler.ops as sops
-import ml_switcheroo_compiler.ops.shape.frontend as sf
+import ml_switcheroo_compiler.ops.shape.api as sf
 import ml_switcheroo_compiler.ops.shape.indexing as ix
 import ml_switcheroo_compiler.ops.shape.pad_and_tile as pt
-from ml_switcheroo_compiler.core.dtype import DType as SwitcherooDType
+
+from zero_mlx._narrow import array_from_op_value
 
 from zero_mlx._types import (
     ArrayInput,
@@ -77,7 +81,7 @@ def _norm_shape(shape: ShapeLike) -> tuple[int, ...]:
 def _binary_op(
     a: ArrayInput,
     b: ArrayInput,
-    op_fn: Callable[[sops.Tensor, sops.Tensor], sops.Tensor],
+    op_fn: Callable[[Tensor, Tensor], OpValue],
     out_dtype: DType | None = None,
 ) -> array:
     """Execute a binary compiler operation with MLX dtype promotion.
@@ -96,7 +100,7 @@ def _binary_op(
     t_b, promoted = arr_a._coerce_other(b, allow_list=True)
     dt = out_dtype if out_dtype is not None else promoted
     res = op_fn(arr_a._tensor, t_b)
-    return array(res, dtype=dt)
+    return array_from_op_value(res, dtype=dt, op_name="binary_op")
 
 
 # ==============================================================================
@@ -230,7 +234,10 @@ def full(
     val_arr = _as_array(vals)
     dt = resolve_dtype(dtype, default=val_arr.dtype)
     if val_arr.ndim == 0:
-        return array(sops.full(shp, val_arr.item(), dtype=to_switcheroo_dtype(dt)), dtype=dt)
+        item_val = val_arr.item()
+        if isinstance(item_val, complex):
+            return broadcast_to(val_arr.astype(dt), shp)
+        return array(sops.full(shp, float(item_val), dtype=to_switcheroo_dtype(dt)), dtype=dt)
     return broadcast_to(val_arr.astype(dt), shp)
 
 
@@ -353,9 +360,10 @@ def arange(
         dt = int32 if all_ints else float32
     else:
         dt = resolve_dtype(dtype)
-    return array(
+    return array_from_op_value(
         sops.arange(actual_start, actual_stop, step, dtype=to_switcheroo_dtype(dt)),
         dtype=dt,
+        op_name="arange",
     )
 
 
@@ -389,9 +397,10 @@ def linspace(
         if (not endpoint and num > 1)
         else float(stop)
     )
-    return array(
+    return array_from_op_value(
         sops.linspace(start, eff_stop, num, dtype=to_switcheroo_dtype(dt)),
         dtype=dt,
+        op_name="linspace",
     )
 
 
@@ -488,7 +497,7 @@ def tril(
     """
     _ = stream
     arr = _as_array(x)
-    return array(pt.tril(arr._tensor, diagonal=k), dtype=arr.dtype)
+    return array_from_op_value(pt.tril(arr._tensor, diagonal=k), dtype=arr.dtype, op_name="tril")
 
 
 def triu(
@@ -510,7 +519,7 @@ def triu(
     """
     _ = stream
     arr = _as_array(x)
-    return array(pt.triu(arr._tensor, diagonal=k), dtype=arr.dtype)
+    return array_from_op_value(pt.triu(arr._tensor, diagonal=k), dtype=arr.dtype, op_name="triu")
 
 
 def diag(
@@ -2232,7 +2241,12 @@ def can_cast(
 
     """
     _ = stream
-    dt_from: DType = from_.dtype if isinstance(from_, array) else resolve_dtype(from_)
+    if isinstance(from_, array):
+        dt_from: DType = from_.dtype
+    elif isinstance(from_, (DType, DtypeCategory, SwitcherooDType, str, type)) or from_ is None:
+        dt_from = resolve_dtype(from_)
+    else:
+        dt_from = _as_array(from_).dtype
     dt_to: DType = resolve_dtype(to)
     return promote_dtypes(dt_from, dt_to) == dt_to
 
@@ -2436,6 +2450,7 @@ def var(
     keepdims: bool = False,
     ddof: int = 0,
     *,
+    correction: int | None = None,
     stream: StreamOrDevice = None,
 ) -> array:
     """Compute the variance along the specified `axis`.
@@ -2445,6 +2460,7 @@ def var(
         axis: Axis or axes along which the variance is computed.
         keepdims: Whether to retain reduced dimensions with size 1.
         ddof: Delta degrees of freedom.
+        correction: Optional Array API degrees-of-freedom override for `ddof`.
         stream: Optional stream or device.
 
     Returns:
@@ -2453,8 +2469,9 @@ def var(
     """
     _ = stream
     arr = _as_array(a)
+    eff_ddof: int = ddof if correction is None else correction
     return array(
-        sops.variance(arr._tensor, axis=axis, keepdims=keepdims, ddof=ddof),
+        sops.variance(arr._tensor, axis=axis, keepdims=keepdims, ddof=eff_ddof),
         dtype=float32,
     )
 
@@ -2465,6 +2482,7 @@ def std(
     keepdims: bool = False,
     ddof: int = 0,
     *,
+    correction: int | None = None,
     stream: StreamOrDevice = None,
 ) -> array:
     """Compute the standard deviation along the specified `axis`.
@@ -2474,6 +2492,7 @@ def std(
         axis: Axis or axes along which the standard deviation is computed.
         keepdims: Whether to retain reduced dimensions with size 1.
         ddof: Delta degrees of freedom.
+        correction: Optional Array API degrees-of-freedom override for `ddof`.
         stream: Optional stream or device.
 
     Returns:
@@ -2482,8 +2501,9 @@ def std(
     """
     _ = stream
     arr = _as_array(a)
+    eff_ddof: int = ddof if correction is None else correction
     return array(
-        sops.std(arr._tensor, axis=axis, keepdims=keepdims, ddof=ddof),
+        sops.std(arr._tensor, axis=axis, keepdims=keepdims, ddof=eff_ddof),
         dtype=float32,
     )
 
@@ -3155,7 +3175,11 @@ def swapaxes(
     """
     _ = stream
     arr = _as_array(a)
-    return array(sf.swapaxes(arr._tensor, axis1, axis2), dtype=arr.dtype)
+    return array_from_op_value(
+        sf.swapaxes(arr._tensor, axis1, axis2),
+        dtype=arr.dtype,
+        op_name="swapaxes",
+    )
 
 
 def moveaxis(
@@ -3179,7 +3203,11 @@ def moveaxis(
     """
     _ = stream
     arr = _as_array(a)
-    return array(sf.moveaxis(arr._tensor, source, destination), dtype=arr.dtype)
+    return array_from_op_value(
+        sf.moveaxis(arr._tensor, source, destination),
+        dtype=arr.dtype,
+        op_name="moveaxis",
+    )
 
 
 def concatenate(
@@ -3218,7 +3246,7 @@ def concatenate(
     from ml_switcheroo_compiler.tracing import global_tracing_state
 
     if not global_tracing_state.is_tracing:
-        return array(sops.concatenate(tensors, axis=ax), dtype=dt)
+        return array_from_op_value(sops.concatenate(tensors, axis=ax), dtype=dt, op_name="concat")
     total_len = builtins.sum(x.shape[ax] for x in arrs)
     ndim = arrs[0].ndim
     acc: array | None = None
@@ -3341,7 +3369,7 @@ def split(
 
     boundaries = [0, *cuts, dim_size]
     out: list[array] = []
-    for start, end in zip(boundaries[:-1], boundaries[1:]):
+    for start, end in zip(boundaries[:-1], boundaries[1:], strict=False):
         slc = tuple(
             builtins.slice(start, end) if i == ax else builtins.slice(None) for i in range(arr.ndim)
         )
@@ -3371,10 +3399,12 @@ def repeat(
 
     """
     _ = stream
-    from zero_mlx.array import array as _array_cls
-
     arr = _as_array(a if a is not None else array)
-    return _array_cls(pt.repeat(arr._tensor, repeats=repeats, axis=axis), dtype=arr.dtype)
+    return array_from_op_value(
+        pt.repeat(arr._tensor, repeats=repeats, axis=axis),
+        dtype=arr.dtype,
+        op_name="repeat",
+    )
 
 
 def tile(
@@ -3397,7 +3427,7 @@ def tile(
     _ = stream
     arr = _as_array(a)
     reps_tuple = (reps,) if isinstance(reps, int) else tuple(int(r) for r in reps)
-    return array(pt.tile(arr._tensor, reps_tuple), dtype=arr.dtype)
+    return array_from_op_value(pt.tile(arr._tensor, reps_tuple), dtype=arr.dtype, op_name="tile")
 
 
 def pad(
@@ -3429,7 +3459,7 @@ def pad(
         if mode == "constant"
         else pt.pad(arr._tensor, pad_width, mode=mode)
     )
-    return array(padded, dtype=arr.dtype)
+    return array_from_op_value(padded, dtype=arr.dtype, op_name="pad")
 
 
 def roll(
@@ -3453,7 +3483,11 @@ def roll(
     """
     _ = stream
     arr = _as_array(a)
-    return array(sops.roll(arr._tensor, shift, axis=axis), dtype=arr.dtype)
+    return array_from_op_value(
+        sops.roll(arr._tensor, shift, axis=axis),
+        dtype=arr.dtype,
+        op_name="roll",
+    )
 
 
 def flip(
@@ -3536,7 +3570,7 @@ def as_strided(
     for flat_idx in range(total_elems):
         rem = flat_idx
         buf_pos = offset
-        for dim_sz, st in zip(reversed(target_shape), reversed(target_strides)):
+        for dim_sz, st in zip(reversed(target_shape), reversed(target_strides), strict=False):
             coord = rem % dim_sz if dim_sz > 0 else 0
             rem = rem // dim_sz if dim_sz > 0 else 0
             buf_pos += coord * st
@@ -3625,7 +3659,10 @@ def broadcast_shapes(*shapes: Sequence[int]) -> tuple[int, ...]:
     from ml_switcheroo_compiler.core.shape import broadcast_shapes as _bs
 
     try:
-        return tuple(int(d) for d in _bs(*shapes))
+        acc: tuple[int, ...] = ()
+        for shp in shapes:
+            acc = _bs(acc, tuple(int(d) for d in shp))
+        return acc
     except ShapeMismatchError as exc:
         raise ValueError(str(exc)) from exc
 
@@ -3723,9 +3760,10 @@ def where(
     dt = promote_dtypes(x_arr.dtype, y_arr.dtype)
     x_t = (x_arr if x_arr.dtype == dt else x_arr.astype(dt))._tensor
     y_t = (y_arr if y_arr.dtype == dt else y_arr.astype(dt))._tensor
-    return array(
+    return array_from_op_value(
         ix.where(c_arr._tensor, x_t, y_t),
         dtype=dt,
+        op_name="where",
     )
 
 
@@ -3752,7 +3790,11 @@ def take(
     arr = _as_array(a)
     idx_raw = _as_array(indices)
     idx_arr = idx_raw if idx_raw.dtype.value.startswith(("int", "uint")) else idx_raw.astype(int32)
-    return array(ix.take(arr._tensor, idx_arr._tensor, axis=axis), dtype=arr.dtype)
+    return array_from_op_value(
+        ix.take(arr._tensor, idx_arr._tensor, axis=axis),
+        dtype=arr.dtype,
+        op_name="take",
+    )
 
 
 def take_along_axis(
@@ -3862,7 +3904,7 @@ def slice(
     idx: list[builtins.slice[int | None, int | None, int | None]] = [
         builtins.slice(0, int(sz)) for sz in slice_size
     ]
-    for s_val, ax in zip(starts, axes):
+    for s_val, ax in zip(starts, axes, strict=False):
         norm_ax = ax if ax >= 0 else arr.ndim + ax
         sz = int(slice_size[norm_ax])
         idx[norm_ax] = builtins.slice(s_val, s_val + sz)
@@ -3903,7 +3945,7 @@ def slice_update(
     idx: list[builtins.slice[int | None, int | None, int | None]] = [
         builtins.slice(None) for _ in range(arr.ndim)
     ]
-    for s_val, ax in zip(starts, axes):
+    for s_val, ax in zip(starts, axes, strict=False):
         norm_ax = ax if ax >= 0 else arr.ndim + ax
         sz = upd.shape[norm_ax] if norm_ax < upd.ndim else 1
         idx[norm_ax] = builtins.slice(s_val, s_val + sz)
@@ -3991,7 +4033,11 @@ def partition(
         ax = -1
     else:
         ax = axis
-    return array(sf.partition(arr._tensor, kth=kth, axis=ax), dtype=arr.dtype)
+    return array_from_op_value(
+        sf.partition(arr._tensor, kth=kth, axis=ax),
+        dtype=arr.dtype,
+        op_name="partition",
+    )
 
 
 def argpartition(
@@ -4020,7 +4066,11 @@ def argpartition(
         ax = -1
     else:
         ax = axis
-    return array(sf.argpartition(arr._tensor, kth=kth, axis=ax), dtype=uint32)
+    return array_from_op_value(
+        sf.argpartition(arr._tensor, kth=kth, axis=ax),
+        dtype=uint32,
+        op_name="argpartition",
+    )
 
 
 def topk(
@@ -4239,9 +4289,10 @@ def addmm(
     c_arr = _as_array(c)
     a_arr = _as_array(a)
     b_arr = _as_array(b)
-    return array(
+    return array_from_op_value(
         sops.addmm(c_arr._tensor, a_arr._tensor, b_arr._tensor, alpha=alpha, beta=beta),
         dtype=result_type(c_arr, a_arr, b_arr),
+        op_name="addmm",
     )
 
 
@@ -4260,9 +4311,10 @@ def inner(a: ArrayInput, b: ArrayInput, *, stream: StreamOrDevice = None) -> arr
     _ = stream
     arr_a = _as_array(a)
     arr_b = _as_array(b)
-    return array(
+    return array_from_op_value(
         sops.inner(arr_a._tensor, arr_b._tensor),
         dtype=promote_dtypes(arr_a.dtype, arr_b.dtype),
+        op_name="inner",
     )
 
 
@@ -4281,9 +4333,10 @@ def outer(a: ArrayInput, b: ArrayInput, *, stream: StreamOrDevice = None) -> arr
     _ = stream
     arr_a = _as_array(a)
     arr_b = _as_array(b)
-    return array(
+    return array_from_op_value(
         sops.outer(arr_a._tensor, arr_b._tensor),
         dtype=promote_dtypes(arr_a.dtype, arr_b.dtype),
+        op_name="outer",
     )
 
 
@@ -4334,9 +4387,13 @@ def tensordot(
     _ = stream
     arr_a = _as_array(a)
     arr_b = _as_array(b)
-    return array(
-        sops.tensordot(arr_a._tensor, arr_b._tensor, axes=axes),
+    axes_arg: int | tuple[Sequence[int], Sequence[int]] = (
+        axes if isinstance(axes, int) else (axes[0], axes[1])
+    )
+    return array_from_op_value(
+        sops.tensordot(arr_a._tensor, arr_b._tensor, axes=axes_arg),
         dtype=promote_dtypes(arr_a.dtype, arr_b.dtype),
+        op_name="tensordot",
     )
 
 
@@ -4360,7 +4417,7 @@ def kron(a: ArrayInput, b: ArrayInput, *, stream: StreamOrDevice = None) -> arra
     exp_a: list[int] = []
     exp_b: list[int] = []
     out_shp: list[int] = []
-    for da, db in zip(shp_a, shp_b):
+    for da, db in zip(shp_a, shp_b, strict=False):
         exp_a.extend([da, 1])
         exp_b.extend([1, db])
         out_shp.append(da * db)
@@ -4414,7 +4471,7 @@ def einsum(subscripts: str, *operands: ArrayInput, stream: StreamOrDevice = None
     arrs = [_as_array(x) for x in operands]
     tensors = [x._tensor for x in arrs]
     dt = result_type(*arrs)
-    return array(sops.einsum(subscripts, *tensors), dtype=dt)
+    return array_from_op_value(sops.einsum(subscripts, *tensors), dtype=dt, op_name="einsum")
 
 
 def einsum_path(

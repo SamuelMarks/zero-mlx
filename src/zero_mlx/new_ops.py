@@ -129,7 +129,7 @@ DiffFnInput = DiffFn
 CompiledFnInput = CompiledFn
 
 
-def _as_array(x: ArrayInput | tuple[array, ...] | list[array]) -> array:
+def _as_array(x: ArrayInput | Sequence[array]) -> array:
     """Convert `x` into a `zero_mlx.array` if not already one.
 
     Args:
@@ -141,8 +141,10 @@ def _as_array(x: ArrayInput | tuple[array, ...] | list[array]) -> array:
     """
     if isinstance(x, array):
         return x
-    if isinstance(x, (tuple, list)) and len(x) == 1 and isinstance(x[0], array):
-        return x[0]
+    if isinstance(x, Sequence) and not isinstance(x, (str, bytes, bytearray)):
+        if len(x) == 1 and isinstance(x[0], array):
+            return x[0]
+        return array(list(x))
     return array(x)
 
 
@@ -418,9 +420,9 @@ def vjp(
     arr_cotangents: list[array] = [_as_array(c) for c in cotangents]
     raw_out = target_fun(*arr_primals)
     outs: list[array] = (
-        [o if isinstance(o, array) else array(o) for o in raw_out]
+        [_as_array(o) for o in raw_out]
         if isinstance(raw_out, (list, tuple))
-        else [raw_out if isinstance(raw_out, array) else array(raw_out)]
+        else [_as_array(raw_out)]
     )
     if isinstance(fun, CustomFunction) and fun._vjp_fun is not None:
         vjp_custom = fun._vjp_fun(*arr_primals, *arr_cotangents, *outs)
@@ -443,12 +445,10 @@ def vjp(
             cur_p[pos] = x_in
             r = target_fun(*cur_p)
             r_list: list[array] = (
-                [o if isinstance(o, array) else array(o) for o in r]
-                if isinstance(r, (list, tuple))
-                else [r if isinstance(r, array) else array(r)]
+                [_as_array(o) for o in r] if isinstance(r, (list, tuple)) else [_as_array(r)]
             )
             total = (r_list[0] * arr_cotangents[0]).sum()
-            for r_item, c_item in zip(r_list[1:], arr_cotangents[1:]):
+            for r_item, c_item in zip(r_list[1:], arr_cotangents[1:], strict=False):
                 total = total + (r_item * c_item).sum()
             return total
 
@@ -478,28 +478,30 @@ def jvp(
     arr_tangents: list[array] = [_as_array(t) for t in tangents]
     raw_out = target_fun(*arr_primals)
     outs: list[array] = (
-        [o if isinstance(o, array) else array(o) for o in raw_out]
+        [_as_array(o) for o in raw_out]
         if isinstance(raw_out, (list, tuple))
-        else [raw_out if isinstance(raw_out, array) else array(raw_out)]
+        else [_as_array(raw_out)]
     )
     if isinstance(fun, CustomFunction) and fun._jvp_fun is not None:
         jvp_custom = fun._jvp_fun(*arr_primals, *arr_tangents)
         return outs, [_as_array(jvp_custom)]
-    plus_args = [p + t * eps for p, t in zip(arr_primals, arr_tangents)]
-    minus_args = [p - t * eps for p, t in zip(arr_primals, arr_tangents)]
+    plus_args = [p + t * eps for p, t in zip(arr_primals, arr_tangents, strict=False)]
+    minus_args = [p - t * eps for p, t in zip(arr_primals, arr_tangents, strict=False)]
     raw_plus = target_fun(*plus_args)
     raw_minus = target_fun(*minus_args)
     list_plus: list[array] = (
-        [o if isinstance(o, array) else array(o) for o in raw_plus]
+        [_as_array(o) for o in raw_plus]
         if isinstance(raw_plus, (list, tuple))
-        else [raw_plus if isinstance(raw_plus, array) else array(raw_plus)]
+        else [_as_array(raw_plus)]
     )
     list_minus: list[array] = (
-        [o if isinstance(o, array) else array(o) for o in raw_minus]
+        [_as_array(o) for o in raw_minus]
         if isinstance(raw_minus, (list, tuple))
-        else [raw_minus if isinstance(raw_minus, array) else array(raw_minus)]
+        else [_as_array(raw_minus)]
     )
-    jvps: list[array] = [(op - om) * (1.0 / (2.0 * eps)) for op, om in zip(list_plus, list_minus)]
+    jvps: list[array] = [
+        (op - om) * (1.0 / (2.0 * eps)) for op, om in zip(list_plus, list_minus, strict=False)
+    ]
     return outs, jvps
 
 
@@ -565,7 +567,7 @@ def vmap(
             [in_axes] * len(arrs) if isinstance(in_axes, int) or in_axes is None else list(in_axes)
         )
         batch_sizes: list[int] = []
-        for a, ax in zip(arrs, axes_seq):
+        for a, ax in zip(arrs, axes_seq, strict=False):
             if ax is not None:
                 norm_ax = ax if ax >= 0 else a.ndim + ax
                 batch_sizes.append(a.shape[norm_ax])
@@ -576,7 +578,7 @@ def vmap(
         single_slices: list[array] = []
         for i in range(batch_size):
             step_args: list[array] = []
-            for a, ax in zip(arrs, axes_seq):
+            for a, ax in zip(arrs, axes_seq, strict=False):
                 if ax is None:
                     step_args.append(a)
                 else:

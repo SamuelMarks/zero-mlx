@@ -83,13 +83,6 @@ def _check_function_node(filepath: str, node: ast.FunctionDef | ast.AsyncFunctio
             violations.append(
                 f"{filepath}:{arg.lineno}: missing type annotation for parameter '{arg.arg}' in '{node.name}'"
             )
-        if (
-            node.name in ("__eq__", "__ne__")
-            and arg.arg == "other"
-            and isinstance(arg.annotation, ast.Name)
-            and arg.annotation.id == "object"
-        ):
-            continue
         violations.extend(_check_annotation(arg.annotation, filepath))
 
     if node.returns is None:
@@ -141,7 +134,6 @@ def _check_ast_node(filepath: str, node: ast.AST) -> list[str]:
                 and isinstance(node.func.value, ast.Name)
                 and node.func.value.id in ("sops", "mops", "ops")
             )
-            and not (node.func.attr == "getmembers" and filepath.endswith("check_api_snapshot.py"))
         ):
             violations.append(
                 f"{filepath}:{node.lineno}: prohibited reflection/cast call '.{node.func.attr}()'"
@@ -170,6 +162,8 @@ def scan_file(filepath: str) -> list[str]:
             violations.append(f"{filepath}:{idx}: prohibited '# pragma: no cover'")
         if ("# noqa" in line or "ruff: noqa" in line) and not filepath.endswith("lint_typing.py"):
             violations.append(f"{filepath}:{idx}: prohibited '# noqa'")
+        if "# type: ignore" in line and not filepath.endswith("lint_typing.py"):
+            violations.append(f"{filepath}:{idx}: prohibited '# type: ignore'")
 
     try:
         tree: ast.Module = ast.parse(source, filename=filepath)

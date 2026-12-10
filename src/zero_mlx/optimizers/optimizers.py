@@ -741,7 +741,7 @@ class MultiOptimizer(Optimizer):
             Selected `Optimizer` instance.
 
         """
-        for filt, opt in zip(self.filters, self.optimizers):
+        for filt, opt in zip(self.filters, self.optimizers, strict=False):
             if filt(path, leaf):
                 return opt
         return self.optimizers[-1]

@@ -3,97 +3,97 @@ repos:
     hooks:
       - id: ruff-format
         name: Ruff Format
-        entry: ruff format .
+        entry: bash -c 'export PATH="$PWD/.venv/bin:$PATH"; exec ruff format .'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: ruff-check
         name: Ruff Check (Fix)
-        entry: ruff check --fix .
+        entry: bash -c 'export PATH="$PWD/.venv/bin:$PATH"; exec ruff check --fix .'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: mypy
         name: Mypy Strict Type Check
-        entry: mypy --strict src tests scripts
+        entry: bash -c 'export PATH="$PWD/.venv/bin:$PATH"; exec mypy --strict src tests scripts'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: lint-typing
         name: AST Typing & Reflection Linter
-        entry: python3 scripts/lint_typing.py
+        entry: bash -c 'export PATH="$PWD/.venv/bin:$PATH"; exec python3 scripts/lint_typing.py'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: interrogate
         name: Interrogate Doc Coverage
-        entry: interrogate -vv -f 100 -M -i -c pyproject.toml src scripts tests
+        entry: bash -c 'export PATH="$PWD/.venv/bin:$PATH"; exec interrogate -vv -f 100 -M -i -c pyproject.toml src scripts tests'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: check-docstrings
         name: AST Docstring Completeness Check
-        entry: python3 scripts/check_docstrings.py src scripts tests
+        entry: bash -c 'export PATH="$PWD/.venv/bin:$PATH"; exec python3 scripts/check_docstrings.py src scripts tests'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: lint-pass
         name: Check Tautological Assertions and Bare Pass
-        entry: python3 scripts/lint_pass.py --check-zero-assertions
+        entry: bash -c 'export PATH="$PWD/.venv/bin:$PATH"; exec python3 scripts/lint_pass.py --check-zero-assertions'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: check-api-parity
-        name: Check API Parity against MLX Snapshot (v0.0.5)
-        entry: python3 scripts/check_api_parity.py
+        name: Check API Parity against MLX Snapshot (v0.0.9)
+        entry: bash -c 'export PATH="$PWD/.venv/bin:$PATH"; exec python3 scripts/check_api_parity.py'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: check-api-snapshot
-        name: Check API Snapshot Grounding (v0.0.5)
-        entry: python3 scripts/check_api_snapshot.py
+        name: Check API Snapshot Grounding (v0.0.9)
+        entry: bash -c 'export PATH="$PWD/.venv/bin:$PATH"; exec python3 scripts/check_api_snapshot.py'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: check-compiler-test-completeness
         name: Check Compiler Parity Test Completeness
-        entry: python3 scripts/check_compiler_test_completeness.py
+        entry: bash -c 'export PATH="$PWD/.venv/bin:$PATH"; exec python3 scripts/check_compiler_test_completeness.py'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: pytest-coverage
         name: Run Pytest Coverage (100% Line & Branch)
-        entry: env SWITCHEROO_EAGER_MODE=1 PYTHONPATH=src pytest --cov=src/zero_mlx --cov=scripts --cov-branch --cov-fail-under=100 --cov-report=term-missing --cov-report=json
+        entry: bash -c 'export PATH="$PWD/.venv/bin:$PATH"; exec env SWITCHEROO_EAGER_MODE=1 PYTHONPATH=src pytest --cov=src/zero_mlx --cov=scripts --cov-branch --cov-fail-under=100 --cov-report=term-missing --cov-report=json'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: update-badges
         name: Update Coverage Shields
-        entry: python3 scripts/update_badges.py
+        entry: bash -c 'export PATH="$PWD/.venv/bin:$PATH"; exec python3 scripts/update_badges.py'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: build
         name: Build Package
-        entry: python3 -m build
+        entry: bash -c 'export PATH="$PWD/.venv/bin:$PATH"; if python3 -c "import hatchling, hatch_requirements_txt" >/dev/null 2>&1; then exec python3 -m build --no-isolation; else exec python3 -m build; fi'
         language: system
         pass_filenames: false
 
       - id: check-3rdparty-imports
         name: Check 3rd-party Imports
-        entry: python3 scripts/check_3rdparty_imports.py
+        entry: bash -c 'export PATH="$PWD/.venv/bin:$PATH"; exec python3 scripts/check_3rdparty_imports.py "$@"' --
         language: system
         types: [python]
         pass_filenames: true

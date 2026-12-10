@@ -5,8 +5,9 @@ from __future__ import annotations
 from typing import Sequence
 
 import ml_switcheroo_compiler.ops as sops
-import ml_switcheroo_compiler.ops.shape.frontend as sf
+import ml_switcheroo_compiler.ops.shape.api as sf
 
+from zero_mlx._narrow import array_from_op_value
 from zero_mlx._types import ArrayInput, DTypeLike, StreamOrDevice
 from zero_mlx.array import _to_tensor, array
 from zero_mlx.dtypes import DType, float32, resolve_dtype, to_switcheroo_dtype, uint32
@@ -90,7 +91,7 @@ def _conv1d_with_pads(
             lhs_dilation=(dilation,),
             rhs_dilation=1,
         )
-        out = array(res, dtype=in_arr.dtype)
+        out = array_from_op_value(res, dtype=in_arr.dtype, op_name="conv")
         return _ops.squeeze(out, axis=0) if unbatched else out
 
     c_in_g = x_b.shape[-1] // groups
@@ -108,7 +109,7 @@ def _conv1d_with_pads(
             lhs_dilation=(dilation,),
             rhs_dilation=1,
         )
-        group_outs.append(array(res_g, dtype=in_arr.dtype))
+        group_outs.append(array_from_op_value(res_g, dtype=in_arr.dtype, op_name="conv"))
     out_all = _ops.concatenate(group_outs, axis=-1)
     return _ops.squeeze(out_all, axis=0) if unbatched else out_all
 
@@ -149,7 +150,7 @@ def _conv2d_with_pads(
             lhs_dilation=dilation,
             rhs_dilation=1,
         )
-        out = array(res, dtype=in_arr.dtype)
+        out = array_from_op_value(res, dtype=in_arr.dtype, op_name="conv")
         return _ops.squeeze(out, axis=0) if unbatched else out
 
     c_in_g = x_b.shape[-1] // groups
@@ -167,7 +168,7 @@ def _conv2d_with_pads(
             lhs_dilation=dilation,
             rhs_dilation=1,
         )
-        group_outs.append(array(res_g, dtype=in_arr.dtype))
+        group_outs.append(array_from_op_value(res_g, dtype=in_arr.dtype, op_name="conv"))
     out_all = _ops.concatenate(group_outs, axis=-1)
     return _ops.squeeze(out_all, axis=0) if unbatched else out_all
 
@@ -208,7 +209,7 @@ def _conv3d_with_pads(
             lhs_dilation=dilation,
             rhs_dilation=1,
         )
-        out = array(res, dtype=in_arr.dtype)
+        out = array_from_op_value(res, dtype=in_arr.dtype, op_name="conv")
         return _ops.squeeze(out, axis=0) if unbatched else out
 
     c_in_g = x_b.shape[-1] // groups
@@ -226,7 +227,7 @@ def _conv3d_with_pads(
             lhs_dilation=dilation,
             rhs_dilation=1,
         )
-        group_outs.append(array(res_g, dtype=in_arr.dtype))
+        group_outs.append(array_from_op_value(res_g, dtype=in_arr.dtype, op_name="conv"))
     out_all = _ops.concatenate(group_outs, axis=-1)
     return _ops.squeeze(out_all, axis=0) if unbatched else out_all
 

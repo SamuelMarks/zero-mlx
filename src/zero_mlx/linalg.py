@@ -9,6 +9,12 @@ import ml_switcheroo_compiler.ops.linalg.decompositions as dec
 import ml_switcheroo_compiler.ops.shape.indexing as ix
 import ml_switcheroo_compiler.ops.shape.pad_and_tile as pt
 
+from zero_mlx._narrow import (
+    array_from_op_value,
+    require_tensor,
+    require_tensor_pair,
+    require_tensor_triple,
+)
 from zero_mlx._types import ArrayInput, AxesLike, StreamOrDevice
 from zero_mlx.array import array
 from zero_mlx.dtypes import DType, float32, int32
@@ -50,8 +56,16 @@ def norm(
     """
     _ = stream
     arr = _as_array(a)
-    res = dec.norm(arr._tensor, ord=ord, axis=axis, keepdims=keepdims)
-    return array(res)
+    ord_arg: int | str | None = (
+        ("inf" if ord > 0 else "-inf")
+        if isinstance(ord, float) and abs(ord) == float("inf")
+        else (int(ord) if isinstance(ord, float) else ord)
+    )
+    axis_arg: int | tuple[int, ...] | None = (
+        None if axis is None else (axis if isinstance(axis, int) else tuple(int(i) for i in axis))
+    )
+    res = dec.norm(arr._tensor, ord=ord_arg, axis=axis_arg, keepdims=keepdims)
+    return array_from_op_value(res, op_name="linalg.norm")
 
 
 def matrix_norm(
@@ -148,8 +162,8 @@ def qr(a: ArrayInput, *, stream: StreamOrDevice = None) -> tuple[array, array]:
         or arr.dtype == DType.bool_
     ):
         raise ValueError("QR requires float types")
-    res = dec.qr(arr._tensor)
-    return (array(res[0]), array(res[1]))
+    q_t, r_t = require_tensor_pair(dec.qr(arr._tensor), op_name="linalg.qr")
+    return (array(q_t), array(r_t))
 
 
 def svd(
@@ -171,10 +185,10 @@ def svd(
     """
     _ = stream
     arr = _as_array(a)
-    res = dec.svd(arr._tensor)
-    u_arr = array(res[0])
-    s_arr = array(res[1]).real
-    vt_arr = array(res[2])
+    u_t, s_t, vt_t = require_tensor_triple(dec.svd(arr._tensor), op_name="linalg.svd")
+    u_arr = array(u_t)
+    s_arr = array(s_t).real
+    vt_arr = array(vt_t)
     if not compute_uv:
         return s_arr
     return (u_arr, s_arr, vt_arr)
@@ -193,7 +207,7 @@ def inv(a: ArrayInput, *, stream: StreamOrDevice = None) -> array:
     """
     _ = stream
     arr = _as_array(a)
-    return array(dec.inv(arr._tensor))
+    return array_from_op_value(dec.inv(arr._tensor), op_name="linalg.inv")
 
 
 def tri_inv(
@@ -215,9 +229,9 @@ def tri_inv(
     """
     _ = stream
     arr = _as_array(a)
-    res = dec.tri_inv(arr._tensor, lower=not upper)
-    res_tri = pt.triu(res) if upper else pt.tril(res)
-    return array(res_tri)
+    res_t = require_tensor(dec.tri_inv(arr._tensor, lower=not upper), op_name="linalg.tri_inv")
+    res_tri = pt.triu(res_t) if upper else pt.tril(res_t)
+    return array_from_op_value(res_tri, op_name="linalg.tri_inv")
 
 
 def cholesky(
@@ -239,7 +253,7 @@ def cholesky(
     """
     _ = stream
     arr = _as_array(a)
-    res = array(dec.cholesky(arr._tensor))
+    res = array_from_op_value(dec.cholesky(arr._tensor), op_name="linalg.cholesky")
     return res.T if upper else res
 
 
@@ -280,7 +294,7 @@ def pinv(a: ArrayInput, *, stream: StreamOrDevice = None) -> array:
     """
     _ = stream
     arr = _as_array(a)
-    return array(dec.pinv(arr._tensor))
+    return array_from_op_value(dec.pinv(arr._tensor), op_name="linalg.pinv")
 
 
 def cross(
@@ -308,9 +322,15 @@ def cross(
     if axis not in (-1, arr_a.ndim - 1):
         arr_a = arr_a.moveaxis(axis, -1)
         arr_b = arr_b.moveaxis(axis, -1)
-        res = array(sops.linalg.cross(arr_a._tensor, arr_b._tensor))
+        res = array_from_op_value(
+            sops.linalg.cross(arr_a._tensor, arr_b._tensor),
+            op_name="linalg.cross",
+        )
         return res.moveaxis(-1, axis)
-    return array(sops.linalg.cross(arr_a._tensor, arr_b._tensor))
+    return array_from_op_value(
+        sops.linalg.cross(arr_a._tensor, arr_b._tensor),
+        op_name="linalg.cross",
+    )
 
 
 def eig(a: ArrayInput, *, stream: StreamOrDevice = None) -> tuple[array, array]:
@@ -326,8 +346,8 @@ def eig(a: ArrayInput, *, stream: StreamOrDevice = None) -> tuple[array, array]:
     """
     _ = stream
     arr = _as_array(a)
-    res = dec.eig(arr._tensor)
-    return (array(res[0]), array(res[1]))
+    w_t, v_t = require_tensor_pair(dec.eig(arr._tensor), op_name="linalg.eig")
+    return (array(w_t), array(v_t))
 
 
 def eigvals(a: ArrayInput, *, stream: StreamOrDevice = None) -> array:
@@ -343,7 +363,7 @@ def eigvals(a: ArrayInput, *, stream: StreamOrDevice = None) -> array:
     """
     _ = stream
     arr = _as_array(a)
-    return array(dec.eigvals(arr._tensor))
+    return array_from_op_value(dec.eigvals(arr._tensor), op_name="linalg.eigvals")
 
 
 def eigh(
@@ -365,8 +385,8 @@ def eigh(
     """
     _ = stream
     arr = _as_array(a)
-    res = dec.eigh(arr._tensor, UPLO=UPLO)
-    return (array(res[0]), array(res[1]))
+    w_t, v_t = require_tensor_pair(dec.eigh(arr._tensor, UPLO=UPLO), op_name="linalg.eigh")
+    return (array(w_t), array(v_t))
 
 
 def eigvalsh(
@@ -388,7 +408,7 @@ def eigvalsh(
     """
     _ = stream
     arr = _as_array(a)
-    return array(dec.eigvalsh(arr._tensor, UPLO=UPLO))
+    return array_from_op_value(dec.eigvalsh(arr._tensor, UPLO=UPLO), op_name="linalg.eigvalsh")
 
 
 def lu(a: ArrayInput, *, stream: StreamOrDevice = None) -> tuple[array, array, array]:
@@ -418,9 +438,17 @@ def lu(a: ArrayInput, *, stream: StreamOrDevice = None) -> tuple[array, array, a
     m, n = arr.shape[-2], arr.shape[-1]
     k = min(m, n)
     eye_k = [[1.0 if r == c else 0.0 for c in range(k)] for r in range(m)]
-    l_strict = array(pt.tril(lu_packed[..., :m, :k]._tensor, diagonal=-1), dtype=arr.dtype)
+    l_strict = array_from_op_value(
+        pt.tril(lu_packed[..., :m, :k]._tensor, diagonal=-1),
+        dtype=arr.dtype,
+        op_name="linalg.lu",
+    )
     l_mat = l_strict + array(eye_k, dtype=arr.dtype)
-    u_mat = array(pt.triu(lu_packed[..., :k, :n]._tensor, diagonal=0), dtype=arr.dtype)
+    u_mat = array_from_op_value(
+        pt.triu(lu_packed[..., :k, :n]._tensor, diagonal=0),
+        dtype=arr.dtype,
+        op_name="linalg.lu",
+    )
     return (pivots, l_mat, u_mat)
 
 
@@ -440,28 +468,47 @@ def lu_factor(a: ArrayInput, *, stream: StreamOrDevice = None) -> tuple[array, a
     m, n = arr.shape[-2], arr.shape[-1]
     k = min(m, n)
     work = arr.copy()
-    row_idx = array(sops.arange(0, m), dtype=int32)
-    col_idx = array(sops.arange(0, n), dtype=int32)
+    row_idx = array_from_op_value(sops.arange(0, m), dtype=int32, op_name="linalg.lu_factor")
+    col_idx = array_from_op_value(sops.arange(0, n), dtype=int32, op_name="linalg.lu_factor")
     for step in range(k):
         pivot_val = work[..., step : step + 1, step : step + 1]
         col_ratio = work[..., :, step : step + 1] / pivot_val
         active_rows = (row_idx > step).reshape((1,) * (arr.ndim - 2) + (m, 1))
-        multipliers = ix.where(
-            active_rows._tensor, col_ratio._tensor, array(0.0, dtype=arr.dtype)._tensor
+        multipliers = require_tensor(
+            ix.where(active_rows._tensor, col_ratio._tensor, array(0.0, dtype=arr.dtype)._tensor),
+            op_name="linalg.lu_factor",
         )
         row_step = work[..., step : step + 1, :]
         active_cols = (col_idx >= step).reshape((1,) * (arr.ndim - 2) + (1, n))
-        elim_update = ix.where(
-            active_cols._tensor,
-            (array(multipliers, dtype=arr.dtype) * row_step)._tensor,
-            array(0.0, dtype=arr.dtype)._tensor,
+        elim_update = require_tensor(
+            ix.where(
+                active_cols._tensor,
+                (array(multipliers, dtype=arr.dtype) * row_step)._tensor,
+                array(0.0, dtype=arr.dtype)._tensor,
+            ),
+            op_name="linalg.lu_factor",
         )
         u_updated = work - array(elim_update, dtype=arr.dtype)
         is_pivot_col = (col_idx == step).reshape((1,) * (arr.ndim - 2) + (1, n))
-        l_col_mask = sops.logical_and(active_rows._tensor, is_pivot_col._tensor)
-        work = array(ix.where(l_col_mask, multipliers, u_updated._tensor), dtype=arr.dtype)
-    piv_ones = array(sops.ones(arr.shape[:-2] + (1,)), dtype=int32)
-    piv_base = array(sops.arange(0, k), dtype=int32).reshape((1,) * (arr.ndim - 2) + (k,))
+        l_col_mask = require_tensor(
+            sops.logical_and(active_rows._tensor, is_pivot_col._tensor),
+            op_name="linalg.lu_factor",
+        )
+        work = array_from_op_value(
+            ix.where(l_col_mask, multipliers, u_updated._tensor),
+            dtype=arr.dtype,
+            op_name="linalg.lu_factor",
+        )
+    piv_ones = array_from_op_value(
+        sops.ones(arr.shape[:-2] + (1,)),
+        dtype=int32,
+        op_name="linalg.lu_factor",
+    )
+    piv_base = array_from_op_value(
+        sops.arange(0, k),
+        dtype=int32,
+        op_name="linalg.lu_factor",
+    ).reshape((1,) * (arr.ndim - 2) + (k,))
     pivots = (piv_ones * piv_base).astype(int32)
     return (work, pivots)
 
@@ -498,8 +545,19 @@ def lu_solve(
     eye_n = array(
         [[1.0 if r == c else 0.0 for c in range(n)] for r in range(n)], dtype=arr_lu.dtype
     )
-    l_mat = array(pt.tril(arr_lu._tensor, diagonal=-1), dtype=arr_lu.dtype) + eye_n
-    u_mat = array(pt.triu(arr_lu._tensor, diagonal=0), dtype=arr_lu.dtype)
+    l_mat = (
+        array_from_op_value(
+            pt.tril(arr_lu._tensor, diagonal=-1),
+            dtype=arr_lu.dtype,
+            op_name="linalg.lu_solve",
+        )
+        + eye_n
+    )
+    u_mat = array_from_op_value(
+        pt.triu(arr_lu._tensor, diagonal=0),
+        dtype=arr_lu.dtype,
+        op_name="linalg.lu_solve",
+    )
     y = solve_triangular(l_mat, arr_b, upper=False, stream=stream)
     return solve_triangular(u_mat, y, upper=True, stream=stream)
 
@@ -524,7 +582,7 @@ def solve(
     _ = stream
     arr_a = _as_array(a)
     arr_b = _as_array(b)
-    return array(dec.solve(arr_a._tensor, arr_b._tensor))
+    return array_from_op_value(dec.solve(arr_a._tensor, arr_b._tensor), op_name="linalg.solve")
 
 
 def solve_triangular(
@@ -549,7 +607,10 @@ def solve_triangular(
     _ = stream
     arr_a = _as_array(a)
     arr_b = _as_array(b)
-    return array(dec.solve_triangular(arr_a._tensor, arr_b._tensor, lower=not upper))
+    return array_from_op_value(
+        dec.solve_triangular(arr_a._tensor, arr_b._tensor, lower=not upper),
+        op_name="linalg.solve_triangular",
+    )
 
 
 def det(a: ArrayInput, *, stream: StreamOrDevice = None) -> array:
@@ -575,7 +636,7 @@ def det(a: ArrayInput, *, stream: StreamOrDevice = None) -> array:
     if "complex" in arr.dtype.value:
         raise ValueError("complex not supported")
     out_dt = arr.dtype if "float" in arr.dtype.value else float32
-    return array(dec.det(arr._tensor), dtype=out_dt)
+    return array_from_op_value(dec.det(arr._tensor), dtype=out_dt, op_name="linalg.det")
 
 
 def slogdet(a: ArrayInput, *, stream: StreamOrDevice = None) -> tuple[array, array]:
@@ -601,8 +662,8 @@ def slogdet(a: ArrayInput, *, stream: StreamOrDevice = None) -> tuple[array, arr
     if "complex" in arr.dtype.value:
         raise ValueError("complex not supported")
     out_dt = arr.dtype if "float" in arr.dtype.value else float32
-    res = dec.slogdet(arr._tensor)
-    return (array(res[0], dtype=out_dt), array(res[1], dtype=out_dt))
+    sign_t, logdet_t = require_tensor_pair(dec.slogdet(arr._tensor), op_name="linalg.slogdet")
+    return (array(sign_t, dtype=out_dt), array(logdet_t, dtype=out_dt))
 
 
 __all__ = [

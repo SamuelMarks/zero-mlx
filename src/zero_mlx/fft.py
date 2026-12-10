@@ -7,6 +7,7 @@ from typing import Sequence
 
 import ml_switcheroo_compiler.ops.signal as sig
 
+from zero_mlx._narrow import array_from_op_value
 from zero_mlx._types import ArrayInput, AxesLike, StreamOrDevice
 from zero_mlx.array import array
 from zero_mlx.dtypes import complex64, float32
@@ -48,7 +49,7 @@ def fft(
     """
     _ = (norm, stream)
     arr = _as_array(a)
-    return array(sig.fft(arr._tensor, n=n, axis=axis), dtype=complex64)
+    return array_from_op_value(sig.fft(arr._tensor, n=n, axis=axis), dtype=complex64, op_name="fft")
 
 
 def ifft(
@@ -74,7 +75,11 @@ def ifft(
     """
     _ = (norm, stream)
     arr = _as_array(a)
-    return array(sig.ifft(arr._tensor, n=n, axis=axis), dtype=complex64)
+    return array_from_op_value(
+        sig.ifft(arr._tensor, n=n, axis=axis),
+        dtype=complex64,
+        op_name="ifft",
+    )
 
 
 def fft2(
@@ -126,7 +131,11 @@ def ifft2(
     """
     _ = (norm, stream)
     arr = _as_array(a)
-    return array(sig.ifft2(arr._tensor, s=s, axes=axes), dtype=complex64)
+    return array_from_op_value(
+        sig.ifft2(arr._tensor, s=s, axes=axes),
+        dtype=complex64,
+        op_name="ifft2",
+    )
 
 
 def fftn(
@@ -152,7 +161,11 @@ def fftn(
     """
     _ = (norm, stream)
     arr = _as_array(a)
-    return array(sig.fftn(arr._tensor, s=s, axes=axes), dtype=complex64)
+    return array_from_op_value(
+        sig.fftn(arr._tensor, s=s, axes=axes),
+        dtype=complex64,
+        op_name="fftn",
+    )
 
 
 def ifftn(
@@ -178,7 +191,11 @@ def ifftn(
     """
     _ = (norm, stream)
     arr = _as_array(a)
-    return array(sig.ifftn(arr._tensor, s=s, axes=axes), dtype=complex64)
+    return array_from_op_value(
+        sig.ifftn(arr._tensor, s=s, axes=axes),
+        dtype=complex64,
+        op_name="ifftn",
+    )
 
 
 def rfft(
@@ -256,7 +273,11 @@ def rfft2(
     """
     _ = (norm, stream)
     arr = _as_array(a)
-    return array(sig.rfft2(arr._tensor, s=s, axes=axes), dtype=complex64)
+    return array_from_op_value(
+        sig.rfft2(arr._tensor, s=s, axes=axes),
+        dtype=complex64,
+        op_name="rfft2",
+    )
 
 
 def irfft2(
@@ -282,7 +303,11 @@ def irfft2(
     """
     _ = (norm, stream)
     arr = _as_array(a)
-    return array(sig.irfft2(arr._tensor, s=s, axes=axes), dtype=float32)
+    return array_from_op_value(
+        sig.irfft2(arr._tensor, s=s, axes=axes),
+        dtype=float32,
+        op_name="irfft2",
+    )
 
 
 def rfftn(
@@ -308,7 +333,11 @@ def rfftn(
     """
     _ = (norm, stream)
     arr = _as_array(a)
-    return array(sig.rfftn(arr._tensor, s=s, axes=axes), dtype=complex64)
+    return array_from_op_value(
+        sig.rfftn(arr._tensor, s=s, axes=axes),
+        dtype=complex64,
+        op_name="rfftn",
+    )
 
 
 def irfftn(
@@ -334,7 +363,11 @@ def irfftn(
     """
     _ = (norm, stream)
     arr = _as_array(a)
-    return array(sig.irfftn(arr._tensor, s=s, axes=axes), dtype=float32)
+    return array_from_op_value(
+        sig.irfftn(arr._tensor, s=s, axes=axes),
+        dtype=float32,
+        op_name="irfftn",
+    )
 
 
 def fftfreq(
@@ -376,7 +409,7 @@ def rfftfreq(
 
     """
     _ = stream
-    return array(sig.rfftfreq(n, d=d), dtype=float32)
+    return array_from_op_value(sig.rfftfreq(n, d=d), dtype=float32, op_name="rfftfreq")
 
 
 def fftshift(
@@ -398,7 +431,11 @@ def fftshift(
     """
     _ = stream
     arr = _as_array(a)
-    return array(sig.fftshift(arr._tensor, axes=axes), dtype=arr.dtype)
+    return array_from_op_value(
+        sig.fftshift(arr._tensor, axes=axes),
+        dtype=arr.dtype,
+        op_name="fftshift",
+    )
 
 
 def ifftshift(
@@ -420,7 +457,11 @@ def ifftshift(
     """
     _ = stream
     arr = _as_array(a)
-    return array(sig.ifftshift(arr._tensor, axes=axes), dtype=arr.dtype)
+    return array_from_op_value(
+        sig.ifftshift(arr._tensor, axes=axes),
+        dtype=arr.dtype,
+        op_name="ifftshift",
+    )
 
 
 def _pad_stft_signal(sig_2d: array, pad_len: int, pad_mode: str) -> array:
