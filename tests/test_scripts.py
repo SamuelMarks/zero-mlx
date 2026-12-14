@@ -51,6 +51,29 @@ def _resolve_requirements_chain(req_path: pathlib.Path) -> str:
     return NL.join(expanded)
 
 
+def _assert_no_build_isolation_uses_no_deps(script_text: str) -> None:
+    """Verify every `pip install --no-build-isolation` command scopes installation with `--no-deps`.
+
+    Passing `--no-build-isolation` without `--no-deps` forces `pip` to disable PEP 517 build
+    isolation globally across transitive VCS dependencies (such as `griffe @ git+...@rest`),
+    breaking packages whose `[build-system].requires` (e.g. `pdm-backend`) are absent from the
+    ambient Python environment.
+
+    Args:
+        script_text: Shell or workflow text containing `pip install` commands.
+
+    """
+    matched_lines: list[str] = [
+        line.strip()
+        for line in script_text.splitlines()
+        if "pip install" in line and "--no-build-isolation" in line
+    ]
+    assert len(matched_lines) >= 1
+    for cmd_line in matched_lines:
+        assert "--no-deps" in cmd_line
+        assert ".[" not in cmd_line
+
+
 def test_check_3rdparty_imports(tmp_path: pathlib.Path) -> None:
     """Test `scripts/check_3rdparty_imports.py` across allowed, stdlib, and forbidden imports.
 
@@ -714,13 +737,22 @@ def test_compiler_completeness_and_matrix_and_badges(tmp_path: pathlib.Path) -> 
         assert "ml_switcheroo-0.0.6" not in resolved_text
 
     req_dev_direct = pathlib.Path("requirements-dev.txt").read_text(encoding="utf-8")
-    for dev_tool in ("mypy", "ruff", "interrogate", "build", "hatchling", "hatch-requirements-txt"):
+    for dev_tool in (
+        "mypy",
+        "ruff",
+        "interrogate",
+        "build",
+        "hatchling",
+        "hatch-requirements-txt",
+        "editables",
+    ):
         assert dev_tool in req_dev_direct
 
     pyproject_text = pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
     assert not any(line.strip().startswith("version =") for line in pyproject_text.splitlines())
     assert 'dynamic = ["version", "dependencies", "optional-dependencies"]' in pyproject_text
     assert 'path = "src/zero_mlx/__init__.py"' in pyproject_text
+    assert 'artifacts = ["requirements*.txt"]' in pyproject_text
     assert '"hatch-requirements-txt"' in pyproject_text
     assert "requirements-dev.txt" in pyproject_text
 
@@ -735,10 +767,23 @@ def test_compiler_completeness_and_matrix_and_badges(tmp_path: pathlib.Path) -> 
     ci_text = pathlib.Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "tags: [ 'v*' ]" in ci_text
     assert "pip install -r requirements-dev.txt" in ci_text
+    assert "pip install --no-build-isolation --no-deps -e ." in ci_text
+    _assert_no_build_isolation_uses_no_deps(ci_text)
     assert "startsWith(github.ref, 'refs/tags/v')" in ci_text
     assert "-py3-none-any.whl" in ci_text
     assert "gh release " in ci_text
 
     setup_text = pathlib.Path("setup_dev_env.sh").read_text(encoding="utf-8")
     assert "pip install -r requirements-dev.txt" in setup_text
+    assert "pip install --no-build-isolation --no-deps -e ." in setup_text
+    _assert_no_build_isolation_uses_no_deps(setup_text)
     assert "ml_switcheroo-0.0.6" not in setup_text
+
+    with pytest.raises(AssertionError):
+        _assert_no_build_isolation_uses_no_deps('pip install --no-build-isolation -e ".[dev]"')
+    with pytest.raises(AssertionError):
+        _assert_no_build_isolation_uses_no_deps(
+            'pip install --no-build-isolation --no-deps -e ".[dev]"'
+        )
+    with pytest.raises(AssertionError):
+        _assert_no_build_isolation_uses_no_deps("pip install -r requirements-dev.txt")

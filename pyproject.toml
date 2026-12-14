@@ -14,6 +14,9 @@ dynamic = ["version", "dependencies", "optional-dependencies"]
 path = "src/zero_mlx/__init__.py"
 pattern = '^__version__(?:\s*:\s*str)?\s*=\s*"(?P<version>[^"]+)"'
 
+[tool.hatch.build.targets.sdist]
+artifacts = ["requirements*.txt"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/zero_mlx"]
 
