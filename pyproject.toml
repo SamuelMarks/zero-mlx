@@ -4,11 +4,18 @@ build-backend = "hatchling.build"
 
 [project]
 name = "zero-mlx"
-version = "0.1.0"
 description = "Zero-dependency pure Python implementation of the MLX API surface."
+readme = "README.md"
 authors = [{ name = "Samuel Marks" }]
 requires-python = ">=3.10"
-dynamic = ["dependencies", "optional-dependencies"]
+dynamic = ["version", "dependencies", "optional-dependencies"]
+
+[tool.hatch.version]
+path = "src/zero_mlx/__init__.py"
+pattern = '^__version__(?:\s*:\s*str)?\s*=\s*"(?P<version>[^"]+)"'
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/zero_mlx"]
 
 [tool.hatch.metadata]
 allow-direct-references = true
@@ -17,6 +24,7 @@ allow-direct-references = true
 files = ["requirements.txt"]
 
 [tool.hatch.metadata.hooks.requirements_txt.optional-dependencies]
+dev = ["requirements-test.txt", "requirements-dev.txt"]
 test = ["requirements-test.txt"]
 cuda = ["requirements-cuda.txt"]
 

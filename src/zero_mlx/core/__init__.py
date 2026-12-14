@@ -338,10 +338,10 @@ from zero_mlx.ops import (
     zeros,
     zeros_like,
 )
+from zero_mlx import __version__
 from zero_mlx.random_state import state
 from zero_mlx.utils import get_array_buffer_size, tree_flatten, tree_unflatten
 
-__version__: str = "0.32.4"
 inf: float = float("inf")
 nan: float = float("nan")
 pi: float = math.pi

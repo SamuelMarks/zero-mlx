@@ -1,0 +1,8 @@
+-r requirements-test.txt
+mypy
+ruff
+interrogate
+build
+hatchling
+hatch-requirements-txt
+editables

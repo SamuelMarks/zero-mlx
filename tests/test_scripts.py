@@ -30,6 +30,27 @@ def _write_lines(path: pathlib.Path, lines: list[str]) -> None:
     path.write_text(NL.join(lines) + NL, encoding="utf-8")
 
 
+def _resolve_requirements_chain(req_path: pathlib.Path) -> str:
+    """Recursively expand `-r <file>` directives in a pip requirements file.
+
+    Args:
+        req_path: Path to the root requirements file.
+
+    Returns:
+        Concatenated requirements text after expanding nested `-r` includes.
+
+    """
+    expanded: list[str] = []
+    for raw_line in req_path.read_text(encoding="utf-8").splitlines():
+        stripped: str = raw_line.strip()
+        if stripped.startswith("-r "):
+            nested_name: str = stripped[3:].strip()
+            expanded.append(_resolve_requirements_chain(req_path.parent / nested_name))
+        else:
+            expanded.append(raw_line)
+    return NL.join(expanded)
+
+
 def test_check_3rdparty_imports(tmp_path: pathlib.Path) -> None:
     """Test `scripts/check_3rdparty_imports.py` across allowed, stdlib, and forbidden imports.
 
@@ -679,18 +700,45 @@ def test_compiler_completeness_and_matrix_and_badges(tmp_path: pathlib.Path) -> 
         "https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.4/ml_switcheroo_compiler-0.0.4-py3-none-any.whl",
     )
     snapshots_wheel: str = "https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl"
-    req_runtime_text = pathlib.Path("requirements.txt").read_text(encoding="utf-8")
+    req_runtime_text = _resolve_requirements_chain(pathlib.Path("requirements.txt"))
     for wheel_url in runtime_wheels:
         assert wheel_url in req_runtime_text
+    assert "pydantic>=2.0.0" in req_runtime_text
     assert "ml-ecosystem-snapshots" not in req_runtime_text
     assert "ml_switcheroo-0.0.6" not in req_runtime_text
 
-    for cfg_path in (
-        "requirements-test.txt",
-        "setup_dev_env.sh",
-        ".github/workflows/ci.yml",
-    ):
-        cfg_text = pathlib.Path(cfg_path).read_text(encoding="utf-8")
+    for req_file in ("requirements-test.txt", "requirements-dev.txt"):
+        resolved_text = _resolve_requirements_chain(pathlib.Path(req_file))
         for wheel_url in (*runtime_wheels, snapshots_wheel):
-            assert wheel_url in cfg_text
-        assert "ml_switcheroo-0.0.6" not in cfg_text
+            assert wheel_url in resolved_text
+        assert "ml_switcheroo-0.0.6" not in resolved_text
+
+    req_dev_direct = pathlib.Path("requirements-dev.txt").read_text(encoding="utf-8")
+    for dev_tool in ("mypy", "ruff", "interrogate", "build", "hatchling", "hatch-requirements-txt"):
+        assert dev_tool in req_dev_direct
+
+    pyproject_text = pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
+    assert not any(line.strip().startswith("version =") for line in pyproject_text.splitlines())
+    assert 'dynamic = ["version", "dependencies", "optional-dependencies"]' in pyproject_text
+    assert 'path = "src/zero_mlx/__init__.py"' in pyproject_text
+    assert '"hatch-requirements-txt"' in pyproject_text
+    assert "requirements-dev.txt" in pyproject_text
+
+    init_text = pathlib.Path("src/zero_mlx/__init__.py").read_text(encoding="utf-8")
+    core_init_text = pathlib.Path("src/zero_mlx/core/__init__.py").read_text(encoding="utf-8")
+    assert '__version__: str = "0.32.5"' in init_text
+    assert "0.32.5" not in core_init_text
+    assert "from zero_mlx import __version__" in core_init_text
+
+    workflows = sorted(p.name for p in pathlib.Path(".github/workflows").iterdir() if p.is_file())
+    assert workflows == ["ci.yml"]
+    ci_text = pathlib.Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "tags: [ 'v*' ]" in ci_text
+    assert "pip install -r requirements-dev.txt" in ci_text
+    assert "startsWith(github.ref, 'refs/tags/v')" in ci_text
+    assert "-py3-none-any.whl" in ci_text
+    assert "gh release " in ci_text
+
+    setup_text = pathlib.Path("setup_dev_env.sh").read_text(encoding="utf-8")
+    assert "pip install -r requirements-dev.txt" in setup_text
+    assert "ml_switcheroo-0.0.6" not in setup_text

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+__version__: str = "0.32.5"
+
 import math
 
 from ml_switcheroo_compiler.core.config import config
@@ -348,7 +350,6 @@ from zero_mlx.linalg import matrix_norm, norm
 from zero_mlx.random_state import state
 from zero_mlx.utils import get_array_buffer_size, tree_flatten, tree_unflatten
 
-__version__: str = "0.32.5"
 inf: float = float("inf")
 nan: float = float("nan")
 pi: float = math.pi

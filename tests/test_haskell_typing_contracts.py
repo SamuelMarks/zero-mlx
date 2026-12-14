@@ -377,6 +377,7 @@ def test_export_archive_codec_and_v0325_features(tmp_path: pathlib.Path) -> None
 
     """
     assert mx.__version__ == "0.32.5"
+    assert mx.core.__version__ == mx.__version__
 
     data = array([1.0, 2.0, 3.0, 4.0], dtype=mx.float32)
     assert float(mx.var(data, correction=1).item().real) == pytest.approx(
