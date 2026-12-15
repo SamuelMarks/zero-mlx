@@ -28,7 +28,8 @@ jobs:
     - name: Install Dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install -r requirements-dev.txt
+        grep -vhE '^(#|-r |ml-ecosystem-snapshots|$)' requirements.txt requirements-test.txt requirements-dev.txt | pip install -r /dev/stdin
+        grep -h '^ml-ecosystem-snapshots' requirements-test.txt | pip install --no-deps -r /dev/stdin
         pip install --no-build-isolation --no-deps -e .
 
     - name: Check Code Formatting (Ruff)
@@ -86,7 +87,7 @@ jobs:
     - name: Build Universal Wheel
       run: |
         rm -rf dist
-        python3 -m build
+        python3 -m build --no-isolation
         ls -la dist/*-py3-none-any.whl
 
     - name: Publish Universal Wheel to GitHub Release
@@ -102,6 +103,7 @@ jobs:
         fi
         if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
           gh release upload "${GITHUB_REF_NAME}" "${WHEELS[0]}" --clobber
+          gh release edit "${GITHUB_REF_NAME}" --draft=false
         else
           gh release create "${GITHUB_REF_NAME}" "${WHEELS[0]}" --title "${GITHUB_REF_NAME}" --generate-notes
         fi

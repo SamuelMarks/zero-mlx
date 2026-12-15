@@ -766,15 +766,18 @@ def test_compiler_completeness_and_matrix_and_badges(tmp_path: pathlib.Path) -> 
     assert workflows == ["ci.yml"]
     ci_text = pathlib.Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "tags: [ 'v*' ]" in ci_text
-    assert "pip install -r requirements-dev.txt" in ci_text
+    assert "requirements-dev.txt" in ci_text
+    assert "pip install --no-deps -r /dev/stdin" in ci_text
     assert "pip install --no-build-isolation --no-deps -e ." in ci_text
     _assert_no_build_isolation_uses_no_deps(ci_text)
     assert "startsWith(github.ref, 'refs/tags/v')" in ci_text
     assert "-py3-none-any.whl" in ci_text
     assert "gh release " in ci_text
+    assert "--draft=false" in ci_text
 
     setup_text = pathlib.Path("setup_dev_env.sh").read_text(encoding="utf-8")
-    assert "pip install -r requirements-dev.txt" in setup_text
+    assert "requirements-dev.txt" in setup_text
+    assert "pip install --no-deps -r /dev/stdin" in setup_text
     assert "pip install --no-build-isolation --no-deps -e ." in setup_text
     _assert_no_build_isolation_uses_no_deps(setup_text)
     assert "ml_switcheroo-0.0.6" not in setup_text
