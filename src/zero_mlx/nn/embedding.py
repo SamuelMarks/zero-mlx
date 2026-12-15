@@ -38,7 +38,7 @@ class Embedding(Module):
             Embedded `array` of shape `(*x.shape, dims)`.
 
         """
-        return self.weight[x]
+        return mx.take(self.weight, x, axis=0)
 
     def as_linear(self, x: array) -> array:
         """Project `x` using the transposed embedding weight matrix `x @ weight.T`.
@@ -156,9 +156,9 @@ class QuantizedEmbedding(Module):
             Dequantized embedded `array` of shape `(*x.shape, dims)`.
 
         """
-        w = self.weight[x]
-        s = self.scales[x]
-        b = self.biases[x] if self.biases is not None else None
+        w = mx.take(self.weight, x, axis=0)
+        s = mx.take(self.scales, x, axis=0)
+        b = mx.take(self.biases, x, axis=0) if self.biases is not None else None
         deq = dequantize(
             w,
             s,

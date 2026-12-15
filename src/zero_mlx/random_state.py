@@ -2,11 +2,29 @@
 
 from __future__ import annotations
 
-from zero_mlx.array import array
-from zero_mlx.dtypes import uint32
+from ml_switcheroo_compiler.core.config import config as _compiler_config
+import ml_switcheroo_compiler.ops as sops
+from ml_switcheroo_compiler.ops.random_stateless import stateless_split
+from ml_switcheroo_compiler.tracing import ProxyTensor
 
-_GLOBAL_SEED: int = 0
-_GLOBAL_KEY: tuple[int, int] = (0, 0)
+from zero_mlx._narrow import require_tensor
+from zero_mlx.array import array
+from zero_mlx.dtypes import to_switcheroo_dtype, uint32
+
+_GLOBAL_STATE: array | None = None
+
+
+def _ensure_global_state() -> array:
+    """Return the active global PRNG key `array`, initializing it lazily if needed.
+
+    Returns:
+        Global PRNG key `array` of shape `(2,)` and dtype `uint32`.
+
+    """
+    global _GLOBAL_STATE
+    if _GLOBAL_STATE is None:
+        _GLOBAL_STATE = array([0, 0], dtype=uint32)
+    return _GLOBAL_STATE
 
 
 def set_global_seed(seed_val: int) -> None:
@@ -16,9 +34,10 @@ def set_global_seed(seed_val: int) -> None:
         seed_val: New integer seed value.
 
     """
-    global _GLOBAL_SEED, _GLOBAL_KEY
-    _GLOBAL_SEED = seed_val
-    _GLOBAL_KEY = ((seed_val >> 32) & 0xFFFFFFFF, seed_val & 0xFFFFFFFF)
+    global _GLOBAL_STATE
+    hi = (seed_val >> 32) & 0xFFFFFFFF
+    lo = seed_val & 0xFFFFFFFF
+    _GLOBAL_STATE = array([hi, lo], dtype=uint32)
 
 
 def state(new_state: array | None = None) -> array:
@@ -31,14 +50,10 @@ def state(new_state: array | None = None) -> array:
         Current PRNG key `array` of shape `(2,)` and dtype `uint32`.
 
     """
-    global _GLOBAL_SEED, _GLOBAL_KEY
+    global _GLOBAL_STATE
     if new_state is not None:
-        flat = new_state.astype(uint32).reshape(-1)
-        k0 = int(flat[0].item().real) if flat.size > 0 else 0
-        k1 = int(flat[1].item().real) if flat.size > 1 else 0
-        _GLOBAL_KEY = (k0 & 0xFFFFFFFF, k1 & 0xFFFFFFFF)
-        _GLOBAL_SEED = (_GLOBAL_KEY[0] << 32) | _GLOBAL_KEY[1]
-    return array([_GLOBAL_KEY[0], _GLOBAL_KEY[1]], dtype=uint32)
+        _GLOBAL_STATE = new_state.astype(uint32).reshape((2,))
+    return _ensure_global_state().copy()
 
 
 def next_global_key() -> array:
@@ -48,11 +63,11 @@ def next_global_key() -> array:
         PRNG key `array` of shape `(2,)` and dtype `uint32`.
 
     """
-    global _GLOBAL_SEED, _GLOBAL_KEY
-    k0, k1 = _GLOBAL_KEY
-    out_arr = array([k0, k1], dtype=uint32)
-    next_k0 = ((k0 ^ 0x9E3779B9) * 0x85EBCA6B) & 0xFFFFFFFF
-    next_k1 = ((k1 + 0x7F4A7C15) * 0xC2B2AE35) & 0xFFFFFFFF
-    _GLOBAL_KEY = (next_k0, next_k1)
-    _GLOBAL_SEED = (next_k0 << 32) | next_k1
-    return out_arr
+    global _GLOBAL_STATE
+    cur_key = _ensure_global_state()
+    split_raw = require_tensor(stateless_split(cur_key._tensor, num=2), op_name="stateless_split")
+    split_u32 = array(sops.cast(split_raw, dtype=to_switcheroo_dtype(uint32)), dtype=uint32)
+    next_key = split_u32[1]
+    if _compiler_config.eager_mode and not isinstance(next_key._tensor.data, ProxyTensor):
+        _GLOBAL_STATE = next_key
+    return cur_key

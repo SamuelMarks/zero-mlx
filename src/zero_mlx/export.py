@@ -8,13 +8,25 @@ import os
 from types import TracebackType
 from typing import IO, Callable, Protocol, Sequence, Union
 
+from ml_switcheroo_compiler import FrontendLiftFault
+from ml_switcheroo_compiler.core.config import ConfigContext
+from ml_switcheroo_compiler.core.tensor import Tensor, TensorConfig
 from ml_switcheroo_compiler.interpreter.environment import InterpreterValue, as_eval_value
 from ml_switcheroo_compiler.interpreter.evaluator import evaluate_graph
-from ml_switcheroo_compiler.tracing.tracer import ProxyTensor, _tracer
+from ml_switcheroo_compiler.tracing import ProxyTensor, TracerSession
+from ml_switcheroo_compiler.transforms import (
+    PassManager,
+    common_subexpression_elimination_pass,
+    constant_folding_pass,
+    dead_code_elimination_pass,
+)
 from ml_switcheroo_ir import (
+    DType as IrDType,
     LogicalEdge,
     LogicalGraph,
     LogicalNode,
+    TensorShape,
+    TensorSpec,
     prove_acyclic_sorted,
 )
 from ml_switcheroo_ir.typeclasses import Codec, CodecError, Err, Ok, Result
@@ -25,12 +37,13 @@ from zero_mlx._errors import (
     ExportCodecFault,
     ExportFileNotFoundFault,
     ExportShapeMismatchFault,
+    UpstreamCompilerFault,
     raise_mlx_boundary,
 )
 from zero_mlx._narrow import array_from_interpreter_value
 from zero_mlx._types import ArrayInput, NestedSequence, Scalar
 from zero_mlx.array import array
-from zero_mlx.dtypes import DType, resolve_dtype
+from zero_mlx.dtypes import DType, resolve_dtype, to_switcheroo_dtype
 
 
 @dataclass(frozen=True)
@@ -615,7 +628,7 @@ def _trace_function_to_record(
     arr_args: tuple[array, ...],
     arr_kwargs: dict[str, array],
 ) -> TracedFunctionRecord:
-    """Trace `fun(*arr_args, **arr_kwargs)` into a strongly-typed `TracedFunctionRecord`.
+    """Trace `fun(*arr_args, **arr_kwargs)` via AoT `TracerSession` and `PassManager` into `TracedFunctionRecord`.
 
     Args:
         fun: Function to trace.
@@ -623,56 +636,107 @@ def _trace_function_to_record(
         arr_kwargs: Keyword `array` inputs.
 
     Returns:
-        Frozen `TracedFunctionRecord` holding the traced `LogicalGraph` and fallback outputs.
+        Frozen `TracedFunctionRecord` holding the optimized `LogicalGraph` and constant output records.
 
     """
-    eager_res = fun(*arr_args, **arr_kwargs)
-    eager_tup: tuple[array, ...] = eager_res if isinstance(eager_res, tuple) else (eager_res,)
-    eager_records: list[EagerOutputRecord] = [
-        EagerOutputRecord(
-            dtype=r.dtype,
-            shape=r.shape,
-            flat_data=_flatten_to_scalars(r.reshape(-1).tolist()),
-        )
-        for r in eager_tup
-    ]
+    const_records: list[EagerOutputRecord] = []
+    raw_slots: list[tuple[str, int, DType]] = []
 
-    graph = _tracer.start_tracing("exported_fn")
-    out_specs: list[TracedOutputSpec] = []
-    try:
+    with ConfigContext(eager_mode=False), TracerSession("exported_fn") as session:
+        graph = session.graph
         proxy_args: list[array] = []
         for idx, a in enumerate(arr_args):
-            p_arr = array(a.tolist(), dtype=a.dtype)
-            p_arr._tensor._data = ProxyTensor(f"arg_{idx}", a.shape, dtype=a.dtype.value)
-            proxy_args.append(p_arr)
+            inp_id = f"arg_{idx}"
+            sw_dt = to_switcheroo_dtype(a.dtype)
+            node = LogicalNode(
+                id=inp_id,
+                op_type="Input",
+                inputs=[],
+                attributes={"dtype": a.dtype.value},
+                shape_metadata=a.shape,
+            )
+            graph.nodes[inp_id] = node
+            graph.inputs.append(inp_id)
+            graph.input_specs[inp_id] = TensorSpec(
+                dtype=IrDType(sw_dt.value),
+                shape=TensorShape(a.shape),
+            )
+            proxy_args.append(
+                array(
+                    Tensor(
+                        ProxyTensor(id=inp_id, shape=a.shape, dtype=a.dtype.value),
+                        TensorConfig(a.shape, sw_dt),
+                    ),
+                    dtype=a.dtype,
+                )
+            )
 
         proxy_kwargs: dict[str, array] = {}
         for k, v in arr_kwargs.items():
-            p_kw = array(v.tolist(), dtype=v.dtype)
-            p_kw._tensor._data = ProxyTensor(f"kw_{k}", v.shape, dtype=v.dtype.value)
-            proxy_kwargs[k] = p_kw
+            inp_id = f"kw_{k}"
+            sw_dt = to_switcheroo_dtype(v.dtype)
+            node = LogicalNode(
+                id=inp_id,
+                op_type="Input",
+                inputs=[],
+                attributes={"dtype": v.dtype.value},
+                shape_metadata=v.shape,
+            )
+            graph.nodes[inp_id] = node
+            graph.inputs.append(inp_id)
+            graph.input_specs[inp_id] = TensorSpec(
+                dtype=IrDType(sw_dt.value),
+                shape=TensorShape(v.shape),
+            )
+            proxy_kwargs[k] = array(
+                Tensor(
+                    ProxyTensor(id=inp_id, shape=v.shape, dtype=v.dtype.value),
+                    TensorConfig(v.shape, sw_dt),
+                ),
+                dtype=v.dtype,
+            )
 
         traced_res = fun(*proxy_args, **proxy_kwargs)
         traced_tup: tuple[array, ...] = (
             traced_res if isinstance(traced_res, tuple) else (traced_res,)
         )
-        for out_idx, r_arr in enumerate(traced_tup):
+        for r_arr in traced_tup:
             if isinstance(r_arr._tensor.data, ProxyTensor):
                 node_id = r_arr._tensor.data.id
                 if node_id not in graph.outputs:
                     graph.outputs.append(node_id)
-                out_specs.append(TracedNodeOutputSpec(node_id=node_id, dtype=r_arr.dtype))
+                out_pos = graph.outputs.index(node_id)
+                raw_slots.append(("node", out_pos, r_arr.dtype))
             else:
-                out_specs.append(TracedConstOutputSpec(const_index=out_idx, dtype=r_arr.dtype))
-    finally:
-        _tracer.stop_tracing()
+                c_idx = len(const_records)
+                const_records.append(
+                    EagerOutputRecord(
+                        dtype=r_arr.dtype,
+                        shape=r_arr.shape,
+                        flat_data=_flatten_to_scalars(r_arr.tolist()),
+                    )
+                )
+                raw_slots.append(("const", c_idx, r_arr.dtype))
+
+    pm = PassManager()
+    pm.add_pass(constant_folding_pass)
+    pm.add_pass(common_subexpression_elimination_pass)
+    pm.add_pass(dead_code_elimination_pass)
+    opt_graph = pm.run(graph)
+
+    out_specs: list[TracedOutputSpec] = []
+    for kind, pos_or_idx, dt in raw_slots:
+        if kind == "node":
+            out_specs.append(TracedNodeOutputSpec(node_id=opt_graph.outputs[pos_or_idx], dtype=dt))
+        else:
+            out_specs.append(TracedConstOutputSpec(const_index=pos_or_idx, dtype=dt))
 
     return TracedFunctionRecord(
         input_shapes=tuple(a.shape for a in arr_args),
         kwarg_shapes={k: v.shape for k, v in arr_kwargs.items()},
-        graph=graph,
+        graph=opt_graph,
         out_specs=tuple(out_specs),
-        eager_outputs=tuple(eager_records),
+        eager_outputs=tuple(const_records),
     )
 
 
@@ -707,28 +771,39 @@ def _evaluate_trace_record(
     """
     if record.out_specs and record.graph.outputs:
         proven_res = prove_acyclic_sorted(record.graph)
-        if isinstance(proven_res, Ok):
-            env_inputs: dict[str, InterpreterValue] = {
-                f"arg_{idx}": as_eval_value(a._tensor.data) for idx, a in enumerate(arr_args)
-            }
-            for k, v in arr_kwargs.items():
-                env_inputs[f"kw_{k}"] = as_eval_value(v._tensor.data)
-            evaluated = evaluate_graph(proven_res.value, env_inputs)
-            outputs: list[array] = []
-            for spec in record.out_specs:
-                if isinstance(spec, TracedNodeOutputSpec):
-                    outputs.append(
-                        array_from_interpreter_value(
-                            evaluated[spec.node_id],
-                            dtype=spec.dtype,
-                            op_name="import_function",
+        if isinstance(proven_res, Err):
+            if record.eager_outputs:
+                return tuple(_materialize_eager_record(item) for item in record.eager_outputs)
+            raise raise_mlx_boundary(
+                Err(
+                    UpstreamCompilerFault(
+                        FrontendLiftFault(
+                            source_span=None,
+                            node_type="export_function",
+                            reason=str(proven_res.error),
                         )
                     )
-                else:
-                    outputs.append(
-                        _materialize_eager_record(record.eager_outputs[spec.const_index])
+                )
+            )
+
+        env_inputs: dict[str, InterpreterValue] = {
+            **{f"arg_{idx}": as_eval_value(a._tensor.data) for idx, a in enumerate(arr_args)},
+            **{f"kw_{k}": as_eval_value(v._tensor.data) for k, v in arr_kwargs.items()},
+        }
+        evaluated = evaluate_graph(proven_res.value, env_inputs)
+        outputs: list[array] = []
+        for spec in record.out_specs:
+            if isinstance(spec, TracedNodeOutputSpec):
+                outputs.append(
+                    array_from_interpreter_value(
+                        evaluated[spec.node_id],
+                        dtype=spec.dtype,
+                        op_name="import_function",
                     )
-            return tuple(outputs)
+                )
+            else:
+                outputs.append(_materialize_eager_record(record.eager_outputs[spec.const_index]))
+        return tuple(outputs)
 
     return tuple(_materialize_eager_record(item) for item in record.eager_outputs)
 

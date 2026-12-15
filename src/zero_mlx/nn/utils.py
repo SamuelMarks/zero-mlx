@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Protocol, Sequence
 
 from zero_mlx._narrow import array_from_pytree_leaf
 from zero_mlx._types import ArrayInput, DTypeLike, PyTree
 from zero_mlx.array import array
 from zero_mlx.distributed import Group
-from zero_mlx.new_ops import _numerical_grad_single
+from zero_mlx.new_ops import _reverse_ad_scalar, checkpoint as _mx_checkpoint
 from zero_mlx.nn.average_gradients import average_gradients
 from zero_mlx.nn.base import Module
-from zero_mlx.utils import tree_map_with_path, tree_unflatten
+from zero_mlx.utils import tree_flatten, tree_unflatten
 
 
 class LossCallable(Protocol):
@@ -129,7 +129,7 @@ def _invoke_loss(
 
 
 def value_and_grad(model: Module, fn: LossCallable) -> ValueAndGradCallable:
-    """Transform `fn` to compute both its value and gradients with respect to `model.trainable_parameters()`.
+    """Transform `fn` to compute both its value and analytical compiler gradients wrt `model.trainable_parameters()`.
 
     Args:
         model: Neural network `Module` whose trainable parameters are differentiated.
@@ -153,48 +153,46 @@ def value_and_grad(model: Module, fn: LossCallable) -> ValueAndGradCallable:
         """
         arr_args = tuple(a if isinstance(a, array) else array(a) for a in args)
         arr_kwargs = {k: (v if isinstance(v, array) else array(v)) for k, v in kwargs.items()}
-        val = _invoke_loss(fn, model, arr_args, arr_kwargs)
+        orig_trainable = model.trainable_parameters()
+        flat_raw = tree_flatten(orig_trainable)
+        flat_items: list[tuple[str, PyTree]] = flat_raw if isinstance(flat_raw, list) else []
+        if not flat_items:
+            val_empty = _invoke_loss(fn, model, arr_args, arr_kwargs)
+            return val_empty, {}
 
-        def _grad_leaf(path: str, leaf: PyTree) -> PyTree:
-            """Compute the parameter gradient for a single `array` leaf at `path`.
+        paths: list[str] = [path for path, _ in flat_items]
+        param_leaves: list[array] = [
+            array_from_pytree_leaf(leaf, op_name="nn.value_and_grad") for _, leaf in flat_items
+        ]
+
+        def _loss_for_params(cur_leaves: Sequence[array]) -> array:
+            """Evaluate `fn` with `model` trainable parameters set to `cur_leaves`.
 
             Args:
-                path: Dot-separated parameter path within `model`.
-                leaf: Parameter leaf value.
+                cur_leaves: Ordered trainable parameter `array` leaves.
 
             Returns:
-                Gradient `array` matching `leaf`.
+                Scalar loss `array`.
 
             """
-            orig_param: array = array_from_pytree_leaf(leaf, op_name="nn.value_and_grad")
+            patch = tree_unflatten(list(zip(paths, cur_leaves, strict=False)))
+            patch_dict: dict[str, PyTree] = patch if isinstance(patch, dict) else {}
+            model.update(patch_dict, strict=False)
+            return _invoke_loss(fn, model, arr_args, arr_kwargs)
 
-            def _loss_for_param(perturbed: array) -> array:
-                """Evaluate loss with `path` set to `perturbed`.
+        try:
+            val, grad_leaves = _reverse_ad_scalar(_loss_for_params, param_leaves)
+        finally:
+            model.update(orig_trainable, strict=False)
 
-                Args:
-                    perturbed: Perturbed parameter `array`.
-
-                Returns:
-                    Scalar loss `array`.
-
-                """
-                patch = tree_unflatten([(path, perturbed)])
-                model.update(patch if isinstance(patch, dict) else {}, strict=False)
-                return _invoke_loss(fn, model, arr_args, arr_kwargs)
-
-            grad_arr = _numerical_grad_single(_loss_for_param, orig_param)
-            restore = tree_unflatten([(path, orig_param)])
-            model.update(restore if isinstance(restore, dict) else {}, strict=False)
-            return grad_arr
-
-        grads = tree_map_with_path(_grad_leaf, model.trainable_parameters())
-        return val, grads if isinstance(grads, dict) else {}
+        grads_tree = tree_unflatten(list(zip(paths, grad_leaves, strict=False)))
+        return val, grads_tree if isinstance(grads_tree, dict) else {}
 
     return _wrapped
 
 
 def checkpoint(module: Module, fn: CheckpointCallable | None = None) -> CheckpointCallable:
-    """Wrap `fn` (or `module.__call__`) with activation checkpointing.
+    """Wrap `fn` (or `module.__call__`) with compiler activation checkpointing.
 
     Args:
         module: `Module` whose activations are checkpointed.
@@ -205,8 +203,26 @@ def checkpoint(module: Module, fn: CheckpointCallable | None = None) -> Checkpoi
 
     """
 
+    def _forward(*args: array, **kwargs: array) -> array:
+        """Execute target forward pass on `*args` and `**kwargs`.
+
+        Args:
+            *args: Positional `array` arguments.
+            **kwargs: Keyword `array` arguments.
+
+        Returns:
+            Primary output `array`.
+
+        """
+        if fn is not None:
+            return fn(*args, **kwargs)
+        res = module._call_forward(*args, **kwargs)
+        return res[0] if isinstance(res, tuple) else res
+
+    ckpt_wrapped = _mx_checkpoint(_forward)
+
     def _checkpointed(*args: array, **kwargs: array) -> array:
-        """Execute checkpointed forward pass.
+        """Execute compiler-checkpointed forward pass.
 
         Args:
             *args: Positional arrays.
@@ -216,10 +232,8 @@ def checkpoint(module: Module, fn: CheckpointCallable | None = None) -> Checkpoi
             Output `array`.
 
         """
-        if fn is not None:
-            return fn(*args, **kwargs)
-        res = module._call_forward(*args, **kwargs)
-        return res[0] if isinstance(res, tuple) else res
+        out = ckpt_wrapped(*args, **kwargs)
+        return array_from_pytree_leaf(out, op_name="nn.checkpoint")
 
     return _checkpointed
 

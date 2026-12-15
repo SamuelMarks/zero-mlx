@@ -1,0 +1,1311 @@
+"""End-to-end Wave 3C tests for general `nn.Module` tree capture, compiler autodiff, and Eager+AoT IR routing."""
+
+from __future__ import annotations
+
+import copy
+import importlib
+import os
+import pathlib
+
+from ml_switcheroo_compiler.backends.eager_registry import ShapeProtocol
+from ml_switcheroo_compiler.backends.registry import get_active_backend
+from ml_switcheroo_compiler.contracts.conversion_pipeline import (
+    trace_functionalized_module_to_proven_graph,
+)
+from ml_switcheroo_compiler.core.config import ConfigContext, config as compiler_config
+from ml_switcheroo_compiler.core.dtype import DType as CDType
+from ml_switcheroo_compiler.core.tensor import Tensor, TensorConfig
+from ml_switcheroo_compiler.interpreter.eager_ir import (
+    eager_ir_audit_scope,
+    get_eager_ir_proven_graphs,
+    get_eager_ir_step_count,
+    reset_eager_ir_telemetry,
+)
+from ml_switcheroo_compiler.core.errors import AutodiffFault
+import ml_switcheroo_compiler.ops as sops
+from ml_switcheroo_compiler.tracing import ProxyTensor, TracerSession
+from ml_switcheroo_ir import (
+    DType as IrDType,
+    LogicalEdge,
+    LogicalGraph,
+    LogicalNode,
+    SymVar,
+    TensorShape,
+    TensorSpec,
+)
+from ml_switcheroo_ir.typeclasses import Err, Ok
+import pytest
+
+import zero_mlx as mx
+from zero_mlx._contracts import ZERO_MLX_DIALECT_CONTRACT, functionalize_mlx_module
+from zero_mlx._narrow import (
+    SymbolicDim,
+    array_from_pytree_leaf,
+    narrow_compiler_tensor,
+    narrow_static_dim,
+    shape_tuple,
+)
+from zero_mlx._types import NestedSequence, PyTree, Scalar
+from zero_mlx.array import _restore_getitem_symbolic_dims, _unwrap_nested_arrays, array
+from zero_mlx.export import TracedFunctionRecord, TracedNodeOutputSpec, _evaluate_trace_record
+import zero_mlx.fast as mx_fast
+import zero_mlx.new_ops as mx_new_ops
+import zero_mlx.nn as nn
+from zero_mlx.nn.utils import LossCallable
+import zero_mlx.optimizers as optim
+from zero_mlx.utils import tree_flatten
+
+
+class MlxMLP(nn.Module):
+    """Multi-layer perceptron using arbitrary `fc1`, `bn`, `fc2`, `out_proj` attribute names."""
+
+    def __init__(self, in_dim: int = 8, hidden_dim: int = 16, out_dim: int = 4) -> None:
+        """Initialize `MlxMLP`.
+
+        Args:
+            in_dim: Input feature dimension.
+            hidden_dim: Hidden layer dimension.
+            out_dim: Output logit dimension.
+
+        """
+        super().__init__()
+        self.fc1 = nn.Linear(in_dim, hidden_dim)
+        self.bn = nn.BatchNorm(hidden_dim)
+        self.fc2 = nn.Linear(hidden_dim, hidden_dim)
+        self.out_proj = nn.Linear(hidden_dim, out_dim)
+
+    def __call__(self, x: array) -> array:
+        """Run forward pass through `MlxMLP`.
+
+        Args:
+            x: Input tensor of shape `(B, in_dim)`.
+
+        Returns:
+            Logit tensor of shape `(B, out_dim)`.
+
+        """
+        h = nn.relu(self.bn(self.fc1(x)))
+        h = nn.silu(self.fc2(h))
+        return self.out_proj(h)
+
+
+class MlxCNN(nn.Module):
+    """NHWC convolutional classifier verifying `(B, 4, 4, 2)` -> `(B, 32)` -> `(B, 2)`."""
+
+    def __init__(self) -> None:
+        """Initialize `MlxCNN` with `conv1`, `bn`, and `fc` layers."""
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_channels=3, out_channels=2, kernel_size=3, stride=1, padding=1)
+        self.bn = nn.BatchNorm(2)
+        self.fc = nn.Linear(32, 2)
+
+    def __call__(self, x: array) -> array:
+        """Run forward pass through `MlxCNN`.
+
+        Args:
+            x: NHWC input tensor of shape `(B, 4, 4, 3)`.
+
+        Returns:
+            Logit tensor of shape `(B, 2)`.
+
+        """
+        h = nn.relu(self.bn(self.conv1(x)))
+        bsz = h.shape[0]
+        flat = h.reshape(bsz, -1)
+        return self.fc(flat)
+
+
+class NanoGPTBlock(nn.Module):
+    """Single causal self-attention + MLP block for `MlxNanoGPT`."""
+
+    def __init__(self, d_model: int, n_heads: int) -> None:
+        """Initialize `NanoGPTBlock`.
+
+        Args:
+            d_model: Model hidden dimension.
+            n_heads: Number of attention heads.
+
+        """
+        super().__init__()
+        self.n_heads: int = n_heads
+        self.head_dim: int = d_model // n_heads
+        self.norm1 = nn.LayerNorm(d_model)
+        self.qkv_proj = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.c_proj = nn.Linear(d_model, d_model, bias=False)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.mlp_fc = nn.Linear(d_model, 2 * d_model)
+        self.mlp_proj = nn.Linear(2 * d_model, d_model)
+
+    def __call__(self, x: array) -> array:
+        """Apply pre-norm causal attention and feed-forward residual block.
+
+        Args:
+            x: Hidden state tensor of shape `(B, T, D)`.
+
+        Returns:
+            Updated hidden state tensor of shape `(B, T, D)`.
+
+        """
+        bsz, seq_len, d_model = x.shape[0], x.shape[1], x.shape[2]
+        h = self.norm1(x)
+        qkv = self.qkv_proj(h)
+        q, k, v = mx.split(qkv, 3, axis=-1)
+        q = q.reshape(bsz, seq_len, self.n_heads, self.head_dim).transpose(0, 2, 1, 3)
+        k = k.reshape(bsz, seq_len, self.n_heads, self.head_dim).transpose(0, 2, 1, 3)
+        v = v.reshape(bsz, seq_len, self.n_heads, self.head_dim).transpose(0, 2, 1, 3)
+        attn_out = mx_fast.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            scale=1.0 / (float(self.head_dim) ** 0.5),
+            mask="causal",
+        )
+        merged = attn_out.transpose(0, 2, 1, 3).reshape(bsz, seq_len, d_model)
+        x = x + self.c_proj(merged)
+        m = self.mlp_proj(nn.gelu(self.mlp_fc(self.norm2(x))))
+        return x + m
+
+
+class MlxNanoGPT(nn.Module):
+    """Compact NanoGPT language model with token/position embeddings, block list, and `lm_head`."""
+
+    def __init__(
+        self, vocab_size: int = 16, max_seq: int = 8, d_model: int = 8, n_heads: int = 2
+    ) -> None:
+        """Initialize `MlxNanoGPT`.
+
+        Args:
+            vocab_size: Vocabulary size.
+            max_seq: Maximum sequence length.
+            d_model: Hidden dimension.
+            n_heads: Attention head count.
+
+        """
+        super().__init__()
+        self.emb = nn.Embedding(vocab_size, d_model)
+        self.pos_emb = nn.Embedding(max_seq, d_model)
+        self.blocks = [NanoGPTBlock(d_model, n_heads)]
+        self.ln_f = nn.LayerNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+
+    def __call__(self, idx: array) -> array:
+        """Compute token logits for integer token IDs `idx`.
+
+        Args:
+            idx: Token index tensor of shape `(B, T)`.
+
+        Returns:
+            Logit tensor of shape `(B, T, vocab_size)`.
+
+        """
+        seq_len = idx.shape[1]
+        pos = mx.arange(0, seq_len, dtype=mx.int32)
+        x = self.emb(idx) + self.pos_emb(pos)
+        for blk in self.blocks:
+            x = blk(x)
+        return self.lm_head(self.ln_f(x))
+
+
+class Gemma4Attention(nn.Module):
+    """Grouped-Query Attention with RMSNorm and 4-D RoPE for `MlxGemma4`."""
+
+    def __init__(self, d_model: int = 16, num_heads: int = 4, num_kv_heads: int = 2) -> None:
+        """Initialize `Gemma4Attention`.
+
+        Args:
+            d_model: Hidden dimension.
+            num_heads: Query head count.
+            num_kv_heads: Key/value head count.
+
+        """
+        super().__init__()
+        self.num_heads: int = num_heads
+        self.num_kv_heads: int = num_kv_heads
+        self.head_dim: int = d_model // num_heads
+        self.q_proj = nn.Linear(d_model, num_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(d_model, num_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(d_model, num_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(num_heads * self.head_dim, d_model, bias=False)
+        self.rope = nn.RoPE(self.head_dim, traditional=False, base=10000.0)
+
+    def __call__(self, x: array) -> array:
+        """Run GQA attention with RoPE over `x`.
+
+        Args:
+            x: Input tensor of shape `(B, T, D)`.
+
+        Returns:
+            Projected attention output of shape `(B, T, D)`.
+
+        """
+        bsz, seq_len = x.shape[0], x.shape[1]
+        q = (
+            self.q_proj(x)
+            .reshape(bsz, seq_len, self.num_heads, self.head_dim)
+            .transpose(0, 2, 1, 3)
+        )
+        k = (
+            self.k_proj(x)
+            .reshape(bsz, seq_len, self.num_kv_heads, self.head_dim)
+            .transpose(0, 2, 1, 3)
+        )
+        v = (
+            self.v_proj(x)
+            .reshape(bsz, seq_len, self.num_kv_heads, self.head_dim)
+            .transpose(0, 2, 1, 3)
+        )
+        q = self.rope(q)
+        k = self.rope(k)
+        attn = mx_fast.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            scale=1.0 / (float(self.head_dim) ** 0.5),
+            mask="causal",
+        )
+        merged = attn.transpose(0, 2, 1, 3).reshape(bsz, seq_len, self.num_heads * self.head_dim)
+        return self.o_proj(merged)
+
+
+class MlxGemma4(nn.Module):
+    """Compact Gemma 4 decoder model with RMSNorm, RoPE, GQA, and GeGLU (`gate_proj`/`up_proj`/`down_proj`)."""
+
+    def __init__(self, vocab_size: int = 16, d_model: int = 16, ffn_dim: int = 24) -> None:
+        """Initialize `MlxGemma4`.
+
+        Args:
+            vocab_size: Vocabulary size.
+            d_model: Hidden dimension.
+            ffn_dim: Intermediate GeGLU dimension.
+
+        """
+        super().__init__()
+        self.embed = nn.Embedding(vocab_size, d_model)
+        self.norm1 = nn.RMSNorm(d_model)
+        self.attn = Gemma4Attention(d_model=d_model, num_heads=4, num_kv_heads=2)
+        self.norm2 = nn.RMSNorm(d_model)
+        self.gate_proj = nn.Linear(d_model, ffn_dim, bias=False)
+        self.up_proj = nn.Linear(d_model, ffn_dim, bias=False)
+        self.down_proj = nn.Linear(ffn_dim, d_model, bias=False)
+        self.final_norm = nn.RMSNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+
+    def __call__(self, tokens: array) -> array:
+        """Run `MlxGemma4` forward pass on token indices.
+
+        Args:
+            tokens: Integer token tensor of shape `(B, T)`.
+
+        Returns:
+            Logit tensor of shape `(B, T, vocab_size)`.
+
+        """
+        x = self.embed(tokens)
+        x = x + self.attn(self.norm1(x))
+        h = self.norm2(x)
+        geglu = nn.gelu(self.gate_proj(h)) * self.up_proj(h)
+        x = x + self.down_proj(geglu)
+        return self.lm_head(self.final_norm(x))
+
+
+class Qwen3Attention(nn.Module):
+    """Qwen 3 GQA attention with QK-RMSNorm, custom-theta RoPE, and traced `offset` support."""
+
+    def __init__(self, d_model: int = 16, num_heads: int = 4, num_kv_heads: int = 2) -> None:
+        """Initialize `Qwen3Attention`.
+
+        Args:
+            d_model: Hidden dimension.
+            num_heads: Query head count.
+            num_kv_heads: Key/value head count.
+
+        """
+        super().__init__()
+        self.num_heads: int = num_heads
+        self.num_kv_heads: int = num_kv_heads
+        self.head_dim: int = d_model // num_heads
+        self.q_proj = nn.Linear(d_model, num_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(d_model, num_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(d_model, num_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(num_heads * self.head_dim, d_model, bias=False)
+        self.q_norm = nn.RMSNorm(self.head_dim)
+        self.k_norm = nn.RMSNorm(self.head_dim)
+        self.rope = nn.RoPE(self.head_dim, traditional=True, base=1000000.0)
+
+    def __call__(self, x: array, offset: int | array = 0) -> array:
+        """Run QK-normalized GQA attention with custom-theta RoPE.
+
+        Args:
+            x: Input tensor of shape `(B, T, D)`.
+            offset: Scalar integer or traced `array` position offset.
+
+        Returns:
+            Output tensor of shape `(B, T, D)`.
+
+        """
+        bsz, seq_len = x.shape[0], x.shape[1]
+        q = self.q_norm(self.q_proj(x).reshape(bsz, seq_len, self.num_heads, self.head_dim))
+        k = self.k_norm(self.k_proj(x).reshape(bsz, seq_len, self.num_kv_heads, self.head_dim))
+        v = self.v_proj(x).reshape(bsz, seq_len, self.num_kv_heads, self.head_dim)
+        q = self.rope(q.transpose(0, 2, 1, 3), offset=offset)
+        k = self.rope(k.transpose(0, 2, 1, 3), offset=offset)
+        v = v.transpose(0, 2, 1, 3)
+        attn = mx_fast.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            scale=1.0 / (float(self.head_dim) ** 0.5),
+            mask="causal",
+        )
+        merged = attn.transpose(0, 2, 1, 3).reshape(bsz, seq_len, self.num_heads * self.head_dim)
+        return self.o_proj(merged)
+
+
+class MlxQwen3(nn.Module):
+    """Compact Qwen 3 decoder model with QK-norm, custom-theta RoPE, GQA, and SwiGLU."""
+
+    def __init__(self, vocab_size: int = 16, d_model: int = 16, ffn_dim: int = 24) -> None:
+        """Initialize `MlxQwen3`.
+
+        Args:
+            vocab_size: Vocabulary size.
+            d_model: Hidden dimension.
+            ffn_dim: Intermediate SwiGLU dimension.
+
+        """
+        super().__init__()
+        self.embed = nn.Embedding(vocab_size, d_model)
+        self.norm1 = nn.RMSNorm(d_model)
+        self.attn = Qwen3Attention(d_model=d_model, num_heads=4, num_kv_heads=2)
+        self.norm2 = nn.RMSNorm(d_model)
+        self.gate_proj = nn.Linear(d_model, ffn_dim, bias=False)
+        self.up_proj = nn.Linear(d_model, ffn_dim, bias=False)
+        self.down_proj = nn.Linear(ffn_dim, d_model, bias=False)
+        self.final_norm = nn.RMSNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+
+    def __call__(self, tokens: array, offset: int | array = 0) -> array:
+        """Run `MlxQwen3` forward pass on `tokens` with optional traced `offset`.
+
+        Args:
+            tokens: Integer token tensor of shape `(B, T)`.
+            offset: Starting position offset (`int` or traced `array`).
+
+        Returns:
+            Logit tensor of shape `(B, T, vocab_size)`.
+
+        """
+        x = self.embed(tokens)
+        x = x + self.attn(self.norm1(x), offset=offset)
+        h = self.norm2(x)
+        swiglu = nn.silu(self.gate_proj(h)) * self.up_proj(h)
+        x = x + self.down_proj(swiglu)
+        return self.lm_head(self.final_norm(x))
+
+
+def test_eager_ir_routing_and_import_respects_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify eager ops build/evaluate `ProvenGraph`s and `SWITCHEROO_EAGER_MODE=0` preserves non-eager mode.
+
+    Args:
+        monkeypatch: Pytest environment monkeypatch fixture.
+
+    """
+    reset_eager_ir_telemetry()
+    with eager_ir_audit_scope():
+        a = array([[1.0, 2.0], [3.0, 4.0]])
+        b = array([[0.5, -1.0], [2.0, 1.5]])
+        out = mx.matmul(a, b) + mx.sin(a)
+        assert out.shape == (2, 2)
+        steps = get_eager_ir_step_count()
+        graphs = get_eager_ir_proven_graphs()
+    assert steps > 0
+    assert len(graphs) > 0
+
+    monkeypatch.setenv("SWITCHEROO_EAGER_MODE", "0")
+    prev_eager = compiler_config.eager_mode
+    try:
+        compiler_config.eager_mode = False
+        importlib.reload(mx)
+        assert compiler_config.eager_mode is False
+    finally:
+        monkeypatch.delenv("SWITCHEROO_EAGER_MODE", raising=False)
+        compiler_config.eager_mode = prev_eager
+        importlib.reload(mx)
+        assert compiler_config.eager_mode is True
+
+
+def test_general_module_tree_capture_and_batchnorm_freeze() -> None:
+    """Verify arbitrary attribute names, nested containers, orphan child tracking, and frozen BatchNorm buffers."""
+    mlp = MlxMLP(in_dim=4, hidden_dim=6, out_dim=2)
+    all_flat = dict(tree_flatten(mlp.parameters()))
+    train_flat = dict(tree_flatten(mlp.trainable_parameters()))
+    assert "fc1.weight" in train_flat
+    assert "fc2.weight" in train_flat
+    assert "out_proj.weight" in train_flat
+    assert "bn.weight" in train_flat
+    assert "bn.bias" in train_flat
+    assert "bn.running_mean" in all_flat
+    assert "bn.running_var" in all_flat
+    assert "bn.running_mean" not in train_flat
+    assert "bn.running_var" not in train_flat
+
+    mlp.eval()
+    assert mlp.training is False
+    assert mlp.bn.training is False
+    mlp.train()
+    assert mlp.training is True
+    assert mlp.bn.training is True
+
+    class ContainerAndOrphanNet(nn.Module):
+        """Module exercising tuple/dict submodule containers, orphan construction, and re-entrant init."""
+
+        def __init__(self) -> None:
+            """Initialize `ContainerAndOrphanNet`."""
+            super().__init__()
+            self.child_0 = nn.Linear(2, 2)
+            _ = nn.Linear(2, 2)
+            self.tuple_blocks = (nn.BatchNorm(2), nn.Linear(2, 2))
+            self.dict_blocks = {"proj": nn.Linear(2, 2), "scale": array([1.0, 2.0])}
+            self.nested_seq = [[nn.BatchNorm(2)], [nn.Linear(2, 2)]]
+            self.nested_dict = {"sub": {"lin": nn.Linear(2, 2)}}
+
+        def __call__(self, x: array) -> array:
+            """Run forward pass through tuple and dict submodules.
+
+            Args:
+                x: Input tensor of shape `(B, 2)`.
+
+            Returns:
+                Output tensor of shape `(B, 2)`.
+
+            """
+            bn_layer = self.tuple_blocks[0]
+            lin_layer = self.tuple_blocks[1]
+            proj_layer = self.dict_blocks["proj"]
+            scale_param = self.dict_blocks["scale"]
+            if (
+                isinstance(bn_layer, nn.BatchNorm)
+                and isinstance(lin_layer, nn.Linear)
+                and isinstance(proj_layer, nn.Linear)
+                and isinstance(scale_param, array)
+            ):
+                return proj_layer(lin_layer(bn_layer(x))) * scale_param
+            return x
+
+    cnet = ContainerAndOrphanNet()
+    c_all = dict(tree_flatten(cnet.parameters()))
+    c_train = dict(tree_flatten(cnet.trainable_parameters()))
+    assert "child_0.weight" in c_train
+    assert "child_1.weight" in c_train
+    assert "tuple_blocks.0.running_mean" in c_all
+    assert "tuple_blocks.0.running_mean" not in c_train
+    assert "tuple_blocks.1.weight" in c_train
+    assert "dict_blocks.proj.weight" in c_train
+    assert "dict_blocks.scale" in c_train
+    assert "nested_seq.0.0.running_mean" in c_all
+    assert "nested_dict.sub.lin.weight" in c_train
+    cnet.apply(lambda p: p * 1.0)
+
+    cnet.eval()
+    assert cnet.tuple_blocks[0].training is False
+    cnet.train()
+    assert cnet.tuple_blocks[0].training is True
+
+    spec = TensorSpec(dtype=IrDType.float32, shape=TensorShape((2, 2)))
+    proven = trace_functionalized_module_to_proven_graph(
+        ZERO_MLX_DIALECT_CONTRACT,
+        cnet,
+        [spec],
+        name="ContainerNet",
+    )
+    assert isinstance(proven, Ok)
+
+    cnet["mixed_list"] = [nn.Linear(2, 2), "tag"]
+    cnet["mixed_dict"] = {"lin": nn.Linear(2, 2), "tag": "meta"}
+    _ = cnet.parameters()
+    _ = cnet.filter_and_map(nn.Module.valid_parameter_filter)
+
+
+def test_aot_proven_graph_and_analytical_grads_across_all_five_models() -> None:
+    """Verify `trace_functionalized_module_to_proven_graph` -> `Ok(ProvenGraph)` and `nn.value_and_grad` across all 5 models."""
+    mx.random.seed(42)
+
+    # 1. MlxMLP
+    mlp = MlxMLP(in_dim=4, hidden_dim=8, out_dim=3)
+    mlp_spec = TensorSpec(dtype=IrDType.float32, shape=TensorShape((2, 4)))
+    assert mlp.bn.running_mean is not None
+    mlp_mean_before = mlp.bn.running_mean.tolist()
+    mlp_proven = trace_functionalized_module_to_proven_graph(
+        ZERO_MLX_DIALECT_CONTRACT,
+        mlp,
+        [mlp_spec],
+        name="MlxMLP",
+    )
+    assert isinstance(mlp_proven, Ok)
+    assert mlp.bn.running_mean is not None
+    assert mlp.bn.running_mean.tolist() == mlp_mean_before
+
+    # Verify functionalize_mlx_module returns updated non-trainable BatchNorm buffers
+    func_mlp_res = functionalize_mlx_module(mlp)
+    assert isinstance(func_mlp_res, Ok)
+    f_mlp = func_mlp_res.value
+    x_mlp = mx.ones((2, 4))
+    fwd_res = f_mlp.pure_forward(
+        f_mlp.trainable_params, f_mlp.non_trainable_buffers, (x_mlp._tensor,)
+    )
+    assert isinstance(fwd_res, Ok)
+    _, updated_bufs = fwd_res.value
+    assert isinstance(updated_bufs, dict) and "bn" in updated_bufs
+
+    # 2. MlxCNN ((B, 4, 4, 3) -> Conv2d (B, 4, 4, 2) -> reshape (B, 32) -> Linear (B, 2)) + dilated Conv2d
+    cnn = MlxCNN()
+    cnn_spec = TensorSpec(
+        dtype=IrDType.float32,
+        shape=TensorShape(("B", 4, 4, 3)),
+    )
+    cnn_proven = trace_functionalized_module_to_proven_graph(
+        ZERO_MLX_DIALECT_CONTRACT,
+        cnn,
+        [cnn_spec],
+        name="MlxCNN",
+    )
+    assert isinstance(cnn_proven, Ok)
+    x_img = mx.random.normal((2, 4, 4, 3))
+    assert cnn(x_img).shape == (2, 2)
+
+    dilated_conv = nn.Conv2d(in_channels=2, out_channels=2, kernel_size=3, padding=0, dilation=2)
+    x_dil = mx.ones((1, 5, 5, 2))
+    assert dilated_conv(x_dil).shape == (1, 1, 1, 2)
+    dil_spec = TensorSpec(
+        dtype=IrDType.float32,
+        shape=TensorShape((1, 5, 5, 2)),
+    )
+    assert isinstance(
+        trace_functionalized_module_to_proven_graph(
+            ZERO_MLX_DIALECT_CONTRACT, dilated_conv, [dil_spec], name="DilatedConv2d"
+        ),
+        Ok,
+    )
+
+    # 3. MlxNanoGPT
+    gpt = MlxNanoGPT(vocab_size=12, max_seq=6, d_model=8, n_heads=2)
+    tok_spec = TensorSpec(dtype=IrDType.int32, shape=TensorShape((2, 4)))
+    gpt_proven = trace_functionalized_module_to_proven_graph(
+        ZERO_MLX_DIALECT_CONTRACT,
+        gpt,
+        [tok_spec],
+        name="MlxNanoGPT",
+    )
+    assert isinstance(gpt_proven, Ok)
+
+    # 4. MlxGemma4
+    gemma = MlxGemma4(vocab_size=12, d_model=16, ffn_dim=24)
+    gemma_proven = trace_functionalized_module_to_proven_graph(
+        ZERO_MLX_DIALECT_CONTRACT,
+        gemma,
+        [tok_spec],
+        name="MlxGemma4",
+    )
+    assert isinstance(gemma_proven, Ok)
+
+    # 5. MlxQwen3 (including traced offset!)
+    qwen = MlxQwen3(vocab_size=12, d_model=16, ffn_dim=24)
+    off_spec = TensorSpec(dtype=IrDType.int32, shape=TensorShape(()))
+    qwen_proven = trace_functionalized_module_to_proven_graph(
+        ZERO_MLX_DIALECT_CONTRACT,
+        qwen,
+        [tok_spec, off_spec],
+        name="MlxQwen3",
+    )
+    assert isinstance(qwen_proven, Ok)
+
+    # Verify analytical compiler nn.value_and_grad produces full non-empty gradients on all 5 models
+    toks = array([[1, 2, 3, 4], [4, 3, 2, 1]], dtype=mx.int32)
+    for model, sample_in in (
+        (mlp, mx.random.normal((2, 4))),
+        (cnn, x_img),
+        (gpt, toks),
+        (gemma, toks),
+        (qwen, toks),
+    ):
+        flat_tr = tree_flatten(model.trainable_parameters())
+        expected_keys = {k for k, _ in (flat_tr if isinstance(flat_tr, list) else [])}
+        assert len(expected_keys) >= 4
+
+        def _make_loss(cur_mod: nn.Module) -> LossCallable:
+            """Bind `cur_mod` into a `LossCallable`-conforming mean-squared loss function.
+
+            Args:
+                cur_mod: Target `nn.Module` instance.
+
+            Returns:
+                Variadic `LossCallable`.
+
+            """
+
+            def _sum_sq_loss(*args: array | nn.Module, **kwargs: array) -> array:
+                """Compute mean squared output loss for gradient verification.
+
+                Args:
+                    *args: Positional input batch `array`.
+                    **kwargs: Unused keyword arguments.
+
+                Returns:
+                    Scalar loss `array`.
+
+                """
+                _ = kwargs
+                x_batch = args[0]
+                if not isinstance(x_batch, array):
+                    return array(0.0)
+                preds = cur_mod._call_forward(x_batch)
+                out_arr = preds[0] if isinstance(preds, tuple) else preds
+                return mx.mean(out_arr * out_arr)
+
+            return _sum_sq_loss
+
+        loss_val, grads_tree = nn.value_and_grad(model, _make_loss(model))(sample_in)
+        assert loss_val.ndim == 0
+        raw_g_flat = tree_flatten(grads_tree)
+        grad_flat = dict(raw_g_flat if isinstance(raw_g_flat, list) else [])
+        assert set(grad_flat.keys()) == expected_keys
+        assert any(
+            isinstance(g, array) and float(mx.sum(mx.abs(g)).item().real) > 0.0
+            for g in grad_flat.values()
+        )
+
+
+def test_mnist_sgd_and_adam_training_convergence() -> None:
+    """Verify synthetic MNIST-style classification loss strictly decreases under both SGD and Adam."""
+    mx.random.seed(7)
+    images = mx.random.normal((8, 4, 4, 1))
+    targets = mx.random.normal((8, 4))
+
+    class TinyMnistNet(nn.Module):
+        """Compact conv+MLP classifier for synthetic 4x4x1 MNIST batches."""
+
+        def __init__(self) -> None:
+            """Initialize `TinyMnistNet`."""
+            super().__init__()
+            self.conv1 = nn.Conv2d(1, 2, kernel_size=3, padding=1)
+            self.fc1 = nn.Linear(32, 8)
+            self.fc2 = nn.Linear(8, 4)
+
+        def __call__(self, x: array) -> array:
+            """Forward pass producing class scores.
+
+            Args:
+                x: Image batch `(B, 4, 4, 1)`.
+
+            Returns:
+                Scores `(B, 4)`.
+
+            """
+            h = nn.relu(self.conv1(x)).reshape(x.shape[0], -1)
+            return self.fc2(nn.relu(self.fc1(h)))
+
+    for opt_kind in ("sgd", "adam"):
+        mx.random.seed(11)
+        net = TinyMnistNet()
+        optimizer: optim.Optimizer = (
+            optim.SGD(learning_rate=0.05) if opt_kind == "sgd" else optim.Adam(learning_rate=0.02)
+        )
+
+        def _make_mse(m: TinyMnistNet) -> LossCallable:
+            """Bind `m` into a `LossCallable` MSE training objective.
+
+            Args:
+                m: Target `TinyMnistNet` instance.
+
+            Returns:
+                Variadic `LossCallable`.
+
+            """
+
+            def _mse_loss(*args: array | nn.Module, **kwargs: array) -> array:
+                """Mean squared error training objective.
+
+                Args:
+                    *args: `(x_in, y_in)` positional batch arrays.
+                    **kwargs: Unused keyword arguments.
+
+                Returns:
+                    Scalar MSE loss.
+
+                """
+                _ = kwargs
+                x_in, y_in = args[0], args[1]
+                if not isinstance(x_in, array) or not isinstance(y_in, array):
+                    return array(0.0)
+                diff = m(x_in) - y_in
+                return mx.mean(diff * diff)
+
+            return _mse_loss
+
+        step_fn = nn.value_and_grad(net, _make_mse(net))
+        first_loss = 0.0
+        last_loss = 0.0
+        for step in range(6):
+            loss_arr, grads = step_fn(images, targets)
+            clipped_grads, norm_arr = optim.clip_grad_norm(grads, max_norm=5.0)
+            assert float(norm_arr.item().real) > 0.0
+            optimizer.update(net, clipped_grads if isinstance(clipped_grads, dict) else grads)
+            cur = float(loss_arr.item().real)
+            if step == 0:
+                first_loss = cur
+            last_loss = cur
+        assert last_loss < first_loss
+
+
+def test_compile_shapeless_nested_autodiff_export_and_tracing_ops(tmp_path: pathlib.Path) -> None:
+    """Test `mx.compile` (caching, `shapeless=True`, PyTree outputs, nested AD), AoT `export_function`, and traced ops.
+
+    Args:
+        tmp_path: Temporary pytest directory fixture.
+
+    """
+    trace_calls: list[int] = []
+    closed_const = array(3.0)
+
+    def _traced_fn(*args: array, **kwargs: array) -> PyTree:
+        """Function exercising reshape with symbolic batch dim, RoPE, slice, and PyTree dict/tuple output.
+
+        Args:
+            *args: Positional input `(B, 4)` tensor and scalar offset.
+            **kwargs: Optional keyword `bias` tensor.
+
+        Returns:
+            Nested dict/tuple/list `PyTree` output.
+
+        """
+        trace_calls.append(1)
+        x = args[0]
+        off = args[1]
+        b_kw = kwargs.get("bias", array(1.0))
+        bsz = x.shape[0]
+        h = x.reshape(bsz, 1, 4)
+        rot = mx_fast.rope(h, dims=4, traditional=True, offset=off)
+        flat = rot.reshape(bsz, -1) + b_kw
+        mx.eval(flat)
+        return {"sum": (flat, [flat * 2.0]), "const": closed_const, "lit": 7, "none": None}
+
+    compiled_shapeless = mx.compile(_traced_fn, shapeless=True)
+    out_b2 = compiled_shapeless(mx.ones((2, 4)), array(1), bias=array(0.5))
+    out_b5 = compiled_shapeless(mx.ones((5, 4)), array(2), bias=array(0.5))
+    assert len(trace_calls) == 1
+    assert isinstance(out_b2, dict) and isinstance(out_b5, dict)
+    tup2 = out_b2["sum"]
+    tup5 = out_b5["sum"]
+    assert isinstance(tup2, tuple) and isinstance(tup2[0], array) and tup2[0].shape == (2, 4)
+    assert isinstance(tup5, tuple) and isinstance(tup5[0], array) and tup5[0].shape == (5, 4)
+
+    # Nested mx.compile + mx.grad + mx.vjp + mx.jvp + mx.vmap + mx.checkpoint inside mx.compile
+    inner_compiled = mx.compile(lambda *a, **kw: a[0] * a[0] + 2.0 * a[0])
+
+    def _outer_ad(*args: array, **kwargs: array) -> array:
+        """Exercise reverse-mode `grad`/`vjp`, forward-mode `jvp`, `vmap`, and `checkpoint` inside `mx.compile`.
+
+        Args:
+            *args: Input 1-D `array` of shape `(3,)`.
+            **kwargs: Unused keyword arguments.
+
+        Returns:
+            Combined `array` of shape `(3,)`.
+
+        """
+        _ = kwargs
+        x = args[0]
+        ckpt_sq = mx.checkpoint(lambda *a, **kw: inner_compiled(a[0]))
+
+        def _ckpt_loss(*c_args: array, **c_kw: array) -> array:
+            """Compute scalar sum over checkpointed `inner_compiled`.
+
+            Args:
+                *c_args: Positional input array.
+                **c_kw: Unused keyword arguments.
+
+            Returns:
+                Scalar sum `array`.
+
+            """
+            _ = c_kw
+            c_out = ckpt_sq(c_args[0])
+            return mx.sum(c_out) if isinstance(c_out, array) else array(0.0)
+
+        g_x = mx.grad(_ckpt_loss)(x)
+        _, vjp_g = mx.vjp(lambda *p: p[0] * 3.0, [x], [mx.ones_like(x)])
+        _, jvp_t = mx.jvp(lambda *p: p[0] * 4.0, [x], [mx.ones_like(x)])
+        vm = mx.vmap(lambda *a, **kw: a[0] + 1.0)(x)
+        if isinstance(g_x, array):
+            return g_x + vjp_g[0] + jvp_t[0] + vm
+        return x
+
+    outer_compiled = mx.compile(_outer_ad)
+    ad_res = outer_compiled(array([1.0, 2.0, 3.0]))
+    assert isinstance(ad_res, array)
+    # g_x = 2x + 2, vjp = 3, jvp = 4, vm = x + 1 -> 3x + 10 -> [13, 16, 19]
+    assert bool(mx.allclose(ad_res, array([13.0, 16.0, 19.0])).item()) is True
+
+    # Non-differentiable integer grad returns zeros_like
+    int_v, int_g = mx.value_and_grad(lambda *a, **kw: mx.sum(a[0]))(array([1, 2], dtype=mx.int32))
+    assert int_v.item() == 3
+    assert isinstance(int_g, array) and int_g.tolist() == [0, 0]
+    with pytest.raises(ValueError):
+        mx.grad(lambda *a, **kw: a[0])(array([1, 2], dtype=mx.int32))
+
+    # Empty parameter module in nn.value_and_grad
+    ident = nn.Identity()
+
+    def _ident_loss(*args: array | nn.Module, **kwargs: array) -> array:
+        """Identity module sum loss.
+
+        Args:
+            *args: Positional input `array`.
+            **kwargs: Unused keyword arguments.
+
+        Returns:
+            Scalar sum `array`.
+
+        """
+        _ = kwargs
+        first = args[0]
+        return mx.sum(ident(first)) if isinstance(first, array) else array(0.0)
+
+    id_val, id_grads = nn.value_and_grad(ident, _ident_loss)(array([2.0, 3.0]))
+    assert float(id_val.item().real) == 5.0 and id_grads == {}
+
+    # AoT tracing of random.split, array.at, slice, slice_update, put_along_axis, pad, full, copy/deepcopy
+    def _traced_array_ops(*args: array, **kwargs: array) -> tuple[array, array]:
+        """Exercise traced PRNG split, `.at`, `slice`, `slice_update`, `put_along_axis`, `pad`, and `full`.
+
+        Args:
+            *args: `(x_vec, key_arr, idx_arr, start_arr, fill_scalar)`.
+            **kwargs: Optional keyword `scale_kw`.
+
+        Returns:
+            2-tuple of updated `(vec_out, subkeys)`.
+
+        """
+        x_vec, key_arr, idx_arr, start_arr, fill_sc = args[0], args[1], args[2], args[3], args[4]
+        kw_sc = kwargs.get("scale_kw", array(1.0))
+        cloned_x = copy.deepcopy(x_vec)
+        subkeys = mx.random.split(key_arr, num=3)
+        at_set = cloned_x.at[0].set(5.0)
+        at_dyn = at_set.at[idx_arr].add(2.0)
+        slc = mx.slice(at_dyn, start_arr, [0], [2])
+        upd = mx.slice_update(at_dyn, slc * 2.0, start_arr, [0])
+        put = mx.put_along_axis(upd, idx_arr, array([9.0]), axis=0)
+        padded = mx.pad(put, (1, 1), constant_values=fill_sc)
+        filled = mx.full((6,), fill_sc)
+        return (padded + filled) * kw_sc, subkeys
+
+    fn_file = str(tmp_path / "aot_ops.mlxfn")
+    mx.export_function(
+        fn_file,
+        _traced_array_ops,
+        array([1.0, 2.0, 3.0, 4.0]),
+        mx.random.key(9),
+        array([1], dtype=mx.int32),
+        array([1], dtype=mx.int32),
+        array(0.5),
+        scale_kw=array(2.0),
+        unused_kw=array(3.0),
+    )
+    imported_fn = mx.import_function(fn_file)
+    assert not isinstance(imported_fn, tuple)
+    imp_vec, imp_keys = imported_fn(
+        array([1.0, 2.0, 3.0, 4.0]),
+        mx.random.key(9),
+        array([1], dtype=mx.int32),
+        array([1], dtype=mx.int32),
+        array(0.5),
+        scale_kw=array(2.0),
+        unused_kw=array(3.0),
+    )
+    assert imp_vec.shape == (6,)
+    assert imp_keys.shape == (3, 2)
+
+
+def test_symbolic_dim_and_nested_array_stack_without_tolist() -> None:
+    """Exercise `SymbolicDim`, `shape_tuple`, `_stack_nested_arrays`, `ShapeProtocol`, and `at_mocker` ND paths."""
+    sym_b = SymbolicDim("B")
+    assert str(sym_b) == "B"
+    assert repr(sym_b) == "SymbolicDim('B')"
+    assert isinstance(narrow_static_dim(sym_b), Err)
+    shp = shape_tuple([sym_b, "T", 4])
+    assert isinstance(shp[0], SymbolicDim) and isinstance(shp[1], SymbolicDim) and shp[2] == 4
+    with pytest.raises((TypeError, ValueError)):
+        shape_tuple([True])
+
+    # Nested sequence containing arrays (both concrete and traced ProxyTensor)
+    stacked = array([[array(1.0), array(2.0)], [array(3.0), array(4.0)]])
+    assert stacked.shape == (2, 2) and stacked.tolist() == [[1.0, 2.0], [3.0, 4.0]]
+    with pytest.raises(ValueError, match="non-uniform length"):
+        _ = array([array([1.0, 2.0]), array([3.0])])
+
+    # Backend buffer (ShapeProtocol) coercion with dtype conversion
+    raw_f64 = sops.array([1.0, 2.0], dtype=CDType.Float64).data
+    assert isinstance(raw_f64, ShapeProtocol)
+    coerced = array(raw_f64, dtype=mx.int32)
+    assert coerced.dtype == mx.int32 and coerced.tolist() == [1, 2]
+
+    # Symbolic reshape variants inside TracerSession
+    with ConfigContext(eager_mode=False), TracerSession("sym_reshape") as sess:
+        p1 = array(
+            Tensor(
+                ProxyTensor("x1", ("B", 4, 2), "float32"), TensorConfig(("B", 4, 2), CDType.Float32)
+            ),
+            dtype=mx.float32,
+        )
+        sess.graph.nodes["x1"] = LogicalNode(
+            id="x1", op_type="Input", inputs=[], shape_metadata=("B", 4, 2)
+        )
+        r1 = p1.reshape(p1.shape[0], -1)
+        assert isinstance(r1.shape[0], SymbolicDim) and r1.shape[1] == 8
+        r2 = r1.reshape(-1, 2, 4)
+        assert isinstance(r2.shape[0], SymbolicDim) and r2.shape[1:] == (2, 4)
+        sq = p1.reshape(p1.shape[0], 1, 8).squeeze()
+        assert isinstance(sq.shape[0], SymbolicDim) and sq.shape[1] == 8
+
+    # Complex / stepped ND `.at` scatter paths (multiply, divide, power, maximum, minimum, subtract, set)
+    grid = mx.arange(6, dtype=mx.float32).reshape((2, 3)) + 1.0
+    assert grid.at[:, ::2].set(9.0).tolist() == [[9.0, 2.0, 9.0], [9.0, 5.0, 9.0]]
+    assert grid.at[:, ::2].subtract(1.0).tolist() == [[0.0, 2.0, 2.0], [3.0, 5.0, 5.0]]
+    assert grid.at[:, ::2].multiply(2.0).tolist() == [[2.0, 2.0, 6.0], [8.0, 5.0, 12.0]]
+    assert grid.at[:, ::2].divide(2.0).tolist() == [[0.5, 2.0, 1.5], [2.0, 5.0, 3.0]]
+    assert grid.at[:, ::2].power(2.0).tolist() == [[1.0, 2.0, 9.0], [16.0, 5.0, 36.0]]
+    assert grid.at[:, ::2].maximum(5.0).tolist() == [[5.0, 2.0, 5.0], [5.0, 5.0, 6.0]]
+    assert grid.at[:, ::2].minimum(2.0).tolist() == [[1.0, 2.0, 2.0], [2.0, 5.0, 2.0]]
+    assert grid.at[1:1].set(9.0).tolist() == grid.tolist()
+    with pytest.raises(IndexError):
+        _ = grid.at[0, 0, 0].set(1.0)
+
+
+def test_autodiff_rules_symbolic_branches_and_edge_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover remaining VJP/JVP rules, symbolic indexing/reshape/ops branches, traced 1D/2D/3D convs, and error guards.
+
+    Args:
+        monkeypatch: Pytest environment monkeypatch fixture.
+
+    """
+
+    class _ArrayLikeNoShape:
+        """Minimal `ArrayProtocol` test stub without `.shape`."""
+
+        dtype: str = "float32"
+
+        def tolist(self) -> Scalar | list[Scalar | NestedSequence]:
+            """Return 1-D list representation.
+
+            Returns:
+                List of floats.
+
+            """
+            return [1.0, 2.0]
+
+    stub = _ArrayLikeNoShape()
+    assert isinstance(narrow_compiler_tensor(stub), Ok)
+    assert array([stub]).shape == (1, 2)
+    assert array_from_pytree_leaf([]).size == 0
+    assert isinstance(narrow_static_dim(SymVar("N")), Err)
+    with pytest.raises(TypeError, match="value_and_grad"):
+        _ = mx_new_ops._narrow_vng_pair(0)
+    with pytest.raises(ValueError, match="Cannot convert string"):
+        _ = array(["invalid_str"])
+    with pytest.raises(ValueError, match="Cannot unwrap"):
+        _ = _unwrap_nested_arrays("invalid_str")
+    assert mx.pad(array([1.0, 2.0]), 1, constant_values=array(9.0)).tolist() == [
+        9.0,
+        1.0,
+        2.0,
+        9.0,
+    ]
+    assert nn.RoPE(4)(mx.ones((2, 3, 4)), offset=mx.ones((2, 1), dtype=mx.int32)).shape == (
+        2,
+        3,
+        4,
+    )
+
+    raw_f32 = sops.array([1.0, 2.0], dtype=CDType.Float32).data
+    assert isinstance(raw_f32, ShapeProtocol)
+    assert array(raw_f32, dtype=mx.float32).tolist() == [1.0, 2.0]
+
+    m2 = mx.zeros((2, 2))
+    m2[0, 1] = 5.0
+    m2[array(1), 0] = 3.0
+    assert m2.tolist() == [[0.0, 5.0], [3.0, 0.0]]
+
+    # Symbolic indexing, reshape, squeeze, astype, ops, and random_state branches
+    with ConfigContext(eager_mode=False), TracerSession("sym_edges") as sess:
+        p1 = array(
+            Tensor(
+                ProxyTensor("sx", ("B", 4, 2), "float32"), TensorConfig(("B", 4, 2), CDType.Float32)
+            ),
+            dtype=mx.float32,
+        )
+        assert array(p1).shape[0] == p1.shape[0]
+        assert p1.astype(mx.float16).shape[0] == p1.shape[0]
+        _ = p1[[0]]
+        _ = p1[:, [0]]
+        assert p1[..., None].shape[-1] == 1
+        assert p1[0].shape == (4, 2)
+        detached_t = Tensor(
+            ProxyTensor("not_in_graph", (2, 1, 8), "float32"),
+            TensorConfig((2, 1, 8), CDType.Float32),
+        )
+        _ = _restore_getitem_symbolic_dims(p1.shape, slice(None), detached_t)
+        assert p1.reshape(SymbolicDim("K", 4), -1).shape[1] == 4
+        assert p1.reshape(p1.shape[0], SymbolicDim("T", 2), 4).shape[2] == 4
+        _ = p1.at[0].set(1.0)
+        _ = mx.mean(array(5.0))
+        _ = mx.mean(mx.ones((2, 3)), axis=0)
+        _ = mx.mean(p1, axis=0)
+        _ = mx.var(p1, axis=0, ddof=0)
+        _ = mx.var(p1, axis=0, ddof=1)
+        assert isinstance(mx.expand_dims(p1, axis=1).shape[0], SymbolicDim)
+        assert isinstance(mx.transpose(p1, axes=(0, 2, 1)).shape[0], SymbolicDim)
+        assert isinstance(mx.zeros_like(p1).shape[0], SymbolicDim)
+        assert isinstance(
+            mx.put_along_axis(
+                p1, mx.zeros((2, 1, 2), dtype=mx.int32), mx.ones((2, 1, 2)), axis=1
+            ).shape[0],
+            SymbolicDim,
+        )
+        _ = mx.random.uniform(shape=(2,))
+        _ = sess
+
+    # Detached ProxyTensor reshape/squeeze outside active_graph
+    p_det = array(
+        Tensor(
+            ProxyTensor("det", ("B", 1, 4), "float32"), TensorConfig(("B", 1, 4), CDType.Float32)
+        ),
+        dtype=mx.float32,
+    )
+    with monkeypatch.context() as mp:
+        mp.setenv("SWITCHEROO_EAGER_MODE", "0")
+        with ConfigContext(eager_mode=False):
+            assert p_det.reshape(p_det.shape[0], 4).shape[1] == 4
+            assert p_det.squeeze(axis=1).shape[1] == 4
+
+    # Reduction axis canonicalization (axis=None and tuple axis) in ZERO_MLX_DIALECT_CONTRACT
+    class _MaxAxesMod(nn.Module):
+        """Module exercising full and multi-axis `mx.max` canonicalization."""
+
+        def __call__(self, x: array) -> array:
+            """Reduce `x` with `axis=None` and `axis=(0, 1)`.
+
+            Args:
+                x: Input 2-D `array`.
+
+            Returns:
+                Scalar sum of reductions.
+
+            """
+            return mx.max(x) + mx.sum(mx.max(x, axis=(0, 1), keepdims=True))
+
+    assert isinstance(
+        trace_functionalized_module_to_proven_graph(
+            ZERO_MLX_DIALECT_CONTRACT,
+            _MaxAxesMod(),
+            [TensorSpec(dtype=IrDType.float32, shape=TensorShape((2, 3)))],
+            name="MaxAxesMod",
+        ),
+        Ok,
+    )
+
+    # Eager ops edge branches (`full` 0-D array, `slice`/`slice_update` 0-D & rank-padded, `fast.rope` 1-D, `RoPE` 4-D 1-D offset)
+    assert mx.full((2,), array(3.0)).tolist() == [3.0, 3.0]
+    assert mx.full((2,), array(1.0 + 2.0j)).shape == (2,)
+    assert mx.slice(array(3.0), [0], [], []).item() == 3.0
+    assert mx.slice_update(array(3.0), array(4.0), [0], []).item() == 4.0
+    assert mx.slice_update(mx.zeros((2, 2)), array([7.0]), [0, 0], [0, 1]).shape == (2, 2)
+    assert mx_fast.rope(array([1.0, 2.0]), dims=2).tolist() == [1.0, 2.0]
+    assert nn.RoPE(4)(mx.ones((2, 2, 3, 4)), offset=array([1, 2])).shape == (2, 2, 3, 4)
+
+    # Traced conv1d, grouped conv2d, and conv3d (batched and unbatched)
+    c1_w = mx.ones((2, 2, 2))
+    c2_wg = mx.ones((4, 2, 2, 2))
+    c3_w = mx.ones((2, 2, 2, 2, 1))
+    conv_compiled = mx.compile(
+        lambda *a, **kw: (
+            mx.conv1d(a[0], c1_w),
+            mx.conv1d(a[0][0], c1_w),
+            mx.conv2d(a[1], c2_wg, groups=2),
+            mx.conv2d(a[1][0], c2_wg, groups=2),
+            mx.conv3d(a[2], c3_w),
+            mx.conv3d(a[2][0], c3_w),
+        )
+    )
+    c_outs = conv_compiled(mx.ones((1, 4, 2)), mx.ones((1, 3, 3, 4)), mx.ones((1, 3, 3, 3, 1)))
+    assert isinstance(c_outs, tuple) and len(c_outs) == 6
+
+    # Vector matmul VJPs (1D@1D, 1D@2D, 2D@1D), size-1 broadcast VJP, rsqrt/stack/max/take_along_axis VJPs
+    v1 = array([2.0, 3.0])
+    m23 = mx.ones((2, 3))
+    assert isinstance(mx.grad(lambda *a, **kw: a[0] @ a[1])(v1, v1), array)
+    assert isinstance(mx.grad(lambda *a, **kw: mx.sum(a[0] @ a[1]), argnums=(0, 1))(v1, m23), tuple)
+    assert isinstance(
+        mx.grad(lambda *a, **kw: mx.sum(a[0] @ a[1]), argnums=(0, 1))(m23.T, v1), tuple
+    )
+    assert isinstance(
+        mx.grad(lambda *a, **kw: mx.sum(a[0] + a[1]), argnums=1)(mx.ones((2, 3)), mx.ones((1, 3))),
+        array,
+    )
+    assert isinstance(mx.grad(lambda *a, **kw: mx.sum(mx.rsqrt(a[0])))(array([1.0, 4.0])), array)
+    assert isinstance(
+        mx.grad(lambda *a, **kw: mx.sum(mx.stack([a[0], a[0] * 2.0])))(array([1.0, 2.0])), array
+    )
+    assert isinstance(
+        mx.grad(lambda *a, **kw: mx.max(a[0]))(array([[1.0, 4.0], [2.0, 3.0]])), array
+    )
+    assert isinstance(
+        mx.grad(lambda *a, **kw: mx.sum(mx.max(a[0], axis=(0, 1))))(mx.ones((2, 2, 2))), array
+    )
+    assert isinstance(
+        mx.grad(lambda *a, **kw: mx.sum(mx.min(a[0], axis=0)))(mx.ones((2, 2))), array
+    )
+    assert isinstance(
+        mx.grad(
+            lambda *a, **kw: mx.sum(
+                mx.take_along_axis(a[0], array([[0], [1]], dtype=mx.int32), axis=1)
+            )
+        )(array([[1.0, 2.0], [3.0, 4.0]])),
+        array,
+    )
+
+    # Traced forward-mode JVP rules (Permute, Cast, Concatenate) & multi-output VJP/JVP in eager and compile
+    def _jvp_multi(*p: array) -> list[array]:
+        """Two-output function exercising `Permute`, `Cast`, and `Concatenate` JVP rules.
+
+        Args:
+            *p: Single 2-D `(2, 2)` primal `array`.
+
+        Returns:
+            List of two output `array`s.
+
+        """
+        t_cast = p[0].transpose((1, 0)).astype(mx.float16).astype(mx.float32)
+        cat = mx.concatenate([t_cast, p[0]], axis=0)
+        return [cat, p[0] * 2.0]
+
+    x22 = array([[1.0, 2.0], [3.0, 4.0]])
+    e_vo, e_vg = mx.vjp(lambda *p: p[0] * 2.0, [x22], [mx.ones_like(x22)])
+    assert len(e_vo) == 1 and len(e_vg) == 1
+    e_jo, e_jt = mx.jvp(_jvp_multi, [x22], [mx.ones_like(x22)])
+    assert len(e_jo) == 2 and len(e_jt) == 2
+
+    traced_multi_ad = mx.compile(
+        lambda *a, **kw: (
+            mx.vjp(_jvp_multi, [a[0]], [mx.ones((4, 2)), mx.ones((2, 2))])[1][0]
+            + mx.jvp(_jvp_multi, [a[0]], [mx.ones_like(a[0])])[1][1]
+        )
+    )
+    assert isinstance(traced_multi_ad(x22), array)
+
+    # vmap edge cases (in_axes=None, out_axes=None, mismatched sizes), compile flags, checkpoint PyTree, CustomFunction error
+    assert mx.vmap(lambda *a, **kw: a[0] * 2.0, in_axes=None)(array([1.0, 2.0])).tolist() == [
+        2.0,
+        4.0,
+    ]
+    assert mx.vmap(lambda *a, **kw: a[0] * 2.0, out_axes=None)(mx.ones((3, 2))).shape == (2,)
+    with pytest.raises(ValueError, match="mismatched"):
+        mx.vmap(lambda *a, **kw: a[0] + a[1])(mx.ones((2, 2)), mx.ones((3, 2)))
+
+    mx.disable_compile()
+    try:
+        out_disabled = mx.compile(lambda *a, **kw: a[0] + 1.0)(array([1.0]))
+        assert isinstance(out_disabled, array) and out_disabled.tolist() == [2.0]
+    finally:
+        mx.enable_compile()
+    assert mx.compile(lambda *a, **kw: "str_const")(array([1.0])) == 0
+    with pytest.raises(ValueError, match="scalar-valued"):
+        mx.compile(lambda *a, **kw: mx.grad(lambda *x, **k: x[0])(a[0]))(array([1.0, 2.0]))
+
+    ckpt_dict = mx.checkpoint(lambda *a, **kw: {"out": a[0]})
+    assert isinstance(ckpt_dict(array([3.0])), dict)
+
+    cf = mx.custom_function(lambda *a, **kw: a[0])
+    cf.vjp(lambda *a, **kw: a[0])
+    with pytest.raises(ValueError, match="scalar-valued"):
+        mx.grad(cf)(array([1.0, 2.0]))
+
+    # Low-level helper edge branches in new_ops & export
+    active_be = get_active_backend()
+    raw_base = sops.zeros((2, 2), dtype=CDType.Float32).data
+    raw_idx = sops.array([[0], [1]], dtype=CDType.Int32).data
+    raw_upd = sops.array([[5.0], [6.0]], dtype=CDType.Float32).data
+    _ = active_be.execute_op(
+        "ScatterElements", raw_base, raw_idx, raw_upd, axis=1, reduction="none"
+    )
+    _ = active_be.execute_op(
+        "ScatterElements",
+        raw_base,
+        sops.array([1], dtype=CDType.Int32).data,
+        sops.array([[9.0, 8.0]], dtype=CDType.Float32).data,
+        axis=0,
+        reduction="none",
+    )
+    _ = active_be.execute_op("Squeeze", sops.zeros((1, 2), dtype=CDType.Float32).data, axis=None)
+
+    assert mx_new_ops._primal_leaf_to_array(2.5, mx.float32, "sc").item() == 2.5
+    with pytest.raises(TypeError):
+        mx_new_ops._primal_leaf_to_array("bad", mx.float32, "sc")
+    assert mx_new_ops._align_tangent_to_template(mx.ones((2, 3)), mx.ones((1, 3))).shape == (1, 3)
+    assert mx_new_ops._align_tangent_to_template(mx.ones((2, 3)), mx.ones((3,))).shape == (3,)
+    assert mx_new_ops._align_tangent_to_template(mx.ones((2, 3, 2)), mx.ones((3, 1))).shape == (
+        3,
+        1,
+    )
+    assert mx_new_ops._align_tangent_to_template(mx.ones((2, 3)), mx.ones((3, 2))).shape == (3, 2)
+    assert mx_new_ops._align_tangent_to_template(mx.ones((3,)), mx.ones((1, 3))).shape == (1, 3)
+
+    g_aux = LogicalGraph(name="aux")
+    assert mx_new_ops._extract_int_dims_from_meta(g_aux, "missing") == ()
+    g_aux.nodes["sym_n"] = LogicalNode(id="sym_n", op_type="Input", shape_metadata=("B", 2))
+    assert mx_new_ops._extract_int_dims_from_meta(g_aux, "sym_n") == ()
+    p_node = LogicalNode(id="pn", op_type="Permute", inputs=["sym_n"], attributes={})
+    _ = mx_new_ops._permute_vjp_rule(g_aux, p_node, "sym_n")
+    s_node = LogicalNode(id="sn", op_type="Sum", inputs=["sym_n"], attributes={"axis": "bad"})
+    _ = mx_new_ops._sum_vjp_rule(g_aux, s_node, "sym_n")
+    g_aux.nodes["c_n"] = LogicalNode(id="c_n", op_type="Input", shape_metadata=(2, 2))
+    _ = mx_new_ops._reduce_broadcast_grad(g_aux, "c_n", (4,), (1, 4))
+    s_node2 = LogicalNode(id="sn2", op_type="Sum", inputs=["c_n"], attributes={"axis": "bad"})
+    _ = mx_new_ops._sum_vjp_rule(g_aux, s_node2, "c_n")
+    m_node = LogicalNode(id="mn", op_type="Max", inputs=["c_n"], attributes={"axis": "bad"})
+    _ = mx_new_ops._reduce_extrema_vjp_rule(g_aux, m_node, "c_n")
+    _ = mx_new_ops._ensure_outer_node_id(array([1.0]), g_aux, "eag")
+    _ = mx_new_ops._concat_jvp_rule(
+        g_aux, LogicalNode(id="cn", op_type="Concat", inputs=["c_n"]), "c_n"
+    )
+    _ = mx_new_ops._permute_jvp_rule(g_aux, p_node, "c_n")
+    _ = mx_new_ops._cast_jvp_rule(
+        g_aux, LogicalNode(id="csn", op_type="Cast", inputs=["c_n"]), "c_n"
+    )
+
+    with pytest.raises(ValueError, match="ad_err"):
+        mx_new_ops._unwrap_proven_ad(
+            Err(AutodiffFault(mode="vjp", op_type=None, node_id=None, reason="ad_err"))
+        )
+
+    cyc = LogicalGraph(
+        name="cyc",
+        nodes={
+            "a": LogicalNode(id="a", op_type="Neg", inputs=["b"]),
+            "b": LogicalNode(id="b", op_type="Neg", inputs=["a"]),
+        },
+        edges=[LogicalEdge(source="a", target="b"), LogicalEdge(source="b", target="a")],
+        outputs=["b"],
+    )
+    with pytest.raises(RuntimeError):
+        mx_new_ops._prove_dag_or_raise(cyc, "mx.compile")
+    bad_rec = TracedFunctionRecord(
+        input_shapes=(),
+        kwarg_shapes={},
+        graph=cyc,
+        out_specs=(TracedNodeOutputSpec(node_id="b", dtype=mx.float32),),
+        eager_outputs=(),
+    )
+    with pytest.raises(RuntimeError):
+        _evaluate_trace_record(bad_rec, (), {})

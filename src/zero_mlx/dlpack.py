@@ -52,7 +52,7 @@ def from_dlpack(
     """
     _ = (copy, stream)
     if isinstance(x, array):
-        return array(x.tolist(), dtype=x.dtype)
+        return x.copy()
     if isinstance(x, DLPackCapsule):
         return array(x.data, dtype=x.dtype)
     if isinstance(x, DLPackConvertible):

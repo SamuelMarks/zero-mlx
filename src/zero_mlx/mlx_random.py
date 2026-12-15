@@ -6,10 +6,10 @@ import math
 
 from ml_switcheroo_compiler.core.tensor import Tensor
 import ml_switcheroo_compiler.ops as sops
-import ml_switcheroo_compiler.ops.shape.api as sf
-import ml_switcheroo_compiler.ops.shape.indexing as ix
+from ml_switcheroo_compiler.ops.random_stateless import stateless_split
 import ml_switcheroo_compiler.random as mrand
 
+from zero_mlx._narrow import require_tensor
 from zero_mlx._types import ArrayInput, DTypeLike, ShapeLike, StreamOrDevice
 from zero_mlx.array import array
 from zero_mlx.dtypes import (
@@ -74,22 +74,6 @@ def _get_key_tensor(key_in: array | PRNGKey | int | None = None) -> Tensor:
     return key(int(key_in))._tensor
 
 
-def _mix32(val: int) -> int:
-    """Apply a 32-bit SplitMix/Murmur3 avalanche hash to an integer.
-
-    Args:
-        val: Input integer.
-
-    Returns:
-        Avalanched 32-bit unsigned integer.
-
-    """
-    x = val & 0xFFFFFFFF
-    x = ((x ^ (x >> 16)) * 0x85EBCA6B) & 0xFFFFFFFF
-    x = ((x ^ (x >> 13)) * 0xC2B2AE35) & 0xFFFFFFFF
-    return (x ^ (x >> 16)) & 0xFFFFFFFF
-
-
 def seed(seed: int) -> None:
     """Seed the global random number generator.
 
@@ -133,17 +117,8 @@ def split(
     """
     _ = stream
     key_arr = key.key if isinstance(key, PRNGKey) else key
-    flat = key_arr.reshape(-1)
-    k0 = int(flat[0].item().real) if flat.size > 0 else 0
-    k1 = int(flat[1].item().real) if flat.size > 1 else 0
-    rows = [
-        [
-            _mix32(k0 ^ (i * 0x9E3779B9)),
-            _mix32(k1 ^ ((i + 1) * 0x7F4A7C15)),
-        ]
-        for i in range(num)
-    ]
-    return array(rows, dtype=uint32)
+    raw_split = require_tensor(stateless_split(key_arr._tensor, num=num), op_name="split")
+    return array(sops.cast(raw_split, dtype=to_switcheroo_dtype(uint32)), dtype=uint32)
 
 
 def uniform(

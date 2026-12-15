@@ -6,15 +6,18 @@ import builtins
 import math
 from typing import Callable, Literal, Sequence
 
+from ml_switcheroo_compiler.core.config import config as _compiler_config
 from ml_switcheroo_compiler.core.dtype import DType as SwitcherooDType
 from ml_switcheroo_compiler.core.shape import OpValue
-from ml_switcheroo_compiler.core.tensor import Tensor
+from ml_switcheroo_compiler.core.tensor import Tensor, TensorConfig
 import ml_switcheroo_compiler.ops as sops
 import ml_switcheroo_compiler.ops.shape.api as sf
+from ml_switcheroo_compiler.ops.shape.dynamic_slicing import dynamic_slice, dynamic_update_slice
 import ml_switcheroo_compiler.ops.shape.indexing as ix
 import ml_switcheroo_compiler.ops.shape.pad_and_tile as pt
+from ml_switcheroo_compiler.tracing import ProxyTensor, global_tracing_state
 
-from zero_mlx._narrow import array_from_op_value
+from zero_mlx._narrow import SymbolicDim, array_from_op_value, require_tensor
 
 from zero_mlx._types import (
     ArrayInput,
@@ -75,7 +78,7 @@ def _norm_shape(shape: ShapeLike) -> tuple[int, ...]:
         return ()
     if isinstance(shape, int):
         return (shape,)
-    return tuple(int(s) for s in shape)
+    return tuple(s if isinstance(s, SymbolicDim) else int(s) for s in shape)
 
 
 def _binary_op(
@@ -144,6 +147,31 @@ def asarray(
     return array(a, dtype=dtype)
 
 
+def _alloc_tensor_to_array(t: Tensor, shp: tuple[int, ...], dt: DType) -> array:
+    """Populate `shape` attribute on traced `Zeros`/`Ones` nodes and wrap into `array`.
+
+    Args:
+        t: Compiler `Tensor` returned by `sops.zeros` or `sops.ones`.
+        shp: Normalized target shape tuple (may contain `SymbolicDim` entries).
+        dt: Target MLX `DType`.
+
+    Returns:
+        Constructed `zero_mlx.array`.
+
+    """
+    active_g = global_tracing_state.active_graph
+    if isinstance(t.data, ProxyTensor) and active_g is not None:
+        nid = str(t.data.id)
+        active_g.nodes[nid].inputs = []
+        active_g.nodes[nid].attributes["shape"] = tuple(int(d) for d in shp)
+        if builtins.any(isinstance(d, SymbolicDim) for d in shp):
+            t = Tensor(
+                ProxyTensor(nid, shp, t.data.dtype),
+                TensorConfig(shp, t.dtype, t.device),
+            )
+    return array(t, dtype=dt)
+
+
 def zeros(
     shape: ShapeLike,
     dtype: DTypeLike = float32,
@@ -164,7 +192,7 @@ def zeros(
     _ = stream
     dt = resolve_dtype(dtype, default=float32)
     shp = _norm_shape(shape)
-    return array(sops.zeros(shp, dtype=to_switcheroo_dtype(dt)), dtype=dt)
+    return _alloc_tensor_to_array(sops.zeros(shp, dtype=to_switcheroo_dtype(dt)), shp, dt)
 
 
 def ones(
@@ -187,7 +215,7 @@ def ones(
     _ = stream
     dt = resolve_dtype(dtype, default=float32)
     shp = _norm_shape(shape)
-    return array(sops.ones(shp, dtype=to_switcheroo_dtype(dt)), dtype=dt)
+    return _alloc_tensor_to_array(sops.ones(shp, dtype=to_switcheroo_dtype(dt)), shp, dt)
 
 
 def empty(
@@ -231,9 +259,19 @@ def full(
     """
     _ = stream
     shp = _norm_shape(shape)
+    if isinstance(vals, (bool, int, float)) and not isinstance(vals, complex):
+        inferred = (
+            bool_ if isinstance(vals, bool) else (int32 if isinstance(vals, int) else float32)
+        )
+        dt = resolve_dtype(dtype, default=inferred)
+        return array(sops.full(shp, float(vals), dtype=to_switcheroo_dtype(dt)), dtype=dt)
     val_arr = _as_array(vals)
     dt = resolve_dtype(dtype, default=val_arr.dtype)
-    if val_arr.ndim == 0:
+    if (
+        val_arr.ndim == 0
+        and _compiler_config.eager_mode
+        and not isinstance(val_arr._tensor.data, ProxyTensor)
+    ):
         item_val = val_arr.item()
         if isinstance(item_val, complex):
             return broadcast_to(val_arr.astype(dt), shp)
@@ -360,6 +398,10 @@ def arange(
         dt = int32 if all_ints else float32
     else:
         dt = resolve_dtype(dtype)
+    if not _compiler_config.eager_mode or global_tracing_state.is_tracing:
+        count = builtins.max(0, math.ceil((float(actual_stop) - float(actual_start)) / float(step)))
+        vals: list[int | float] = [actual_start + idx * step for idx in range(count)]
+        return array(sops.array(vals, dtype=to_switcheroo_dtype(dt)), dtype=dt)
     return array_from_op_value(
         sops.arange(actual_start, actual_stop, step, dtype=to_switcheroo_dtype(dt)),
         dtype=dt,
@@ -2290,7 +2332,7 @@ def to_fp8(x: ArrayInput, *, stream: StreamOrDevice = None) -> array:
     """
     _ = stream
     arr = _as_array(x)
-    return array(sops.cast(arr._tensor, to_switcheroo_dtype(uint8)), dtype=uint8)
+    return array(sops.cast(arr._tensor, dtype=to_switcheroo_dtype(uint8)), dtype=uint8)
 
 
 def from_fp8(
@@ -2313,7 +2355,7 @@ def from_fp8(
     _ = stream
     arr = _as_array(x)
     dt = resolve_dtype(dtype, default=bfloat16)
-    return array(sops.cast(arr._tensor, to_switcheroo_dtype(dt)), dtype=dt)
+    return array(sops.cast(arr._tensor, dtype=to_switcheroo_dtype(dt)), dtype=dt)
 
 
 # ==============================================================================
@@ -2419,6 +2461,33 @@ def prod(
     return array(sops.prod(arr._tensor, axis=axis, keepdims=keepdims), dtype=out_dt)
 
 
+def _reduction_element_count(shape: tuple[int, ...], axis: AxesLike) -> int | None:
+    """Compute the concrete number of reduced elements for `shape` along `axis`, or `None` if symbolic.
+
+    Args:
+        shape: Array shape tuple (may contain `SymbolicDim` entries).
+        axis: Reduction axis, sequence of axes, or `None` for full reduction.
+
+    Returns:
+        Positive integer reduced element count if all reduced axes are static, else `None`.
+
+    """
+    ndim = len(shape)
+    if ndim == 0:
+        return 1
+    if axis is None:
+        axes_tuple = tuple(range(ndim))
+    elif isinstance(axis, int):
+        axes_tuple = (axis if axis >= 0 else ndim + axis,)
+    else:
+        axes_tuple = tuple(ax if ax >= 0 else ndim + ax for ax in axis)
+    dims = [shape[ax] for ax in axes_tuple]
+    if builtins.any(isinstance(d, SymbolicDim) for d in dims):
+        return None
+    count = math.prod(int(d) for d in dims)
+    return count if count > 0 else None
+
+
 def mean(
     a: ArrayInput,
     axis: AxesLike = None,
@@ -2441,6 +2510,11 @@ def mean(
     _ = stream
     arr = _as_array(a)
     out_dt = float32 if arr.dtype.value.startswith(("int", "uint", "bool")) else arr.dtype
+    if not _compiler_config.eager_mode or global_tracing_state.is_tracing:
+        count = _reduction_element_count(arr.shape, axis)
+        if count is not None:
+            summed = sum(arr.astype(out_dt), axis=axis, keepdims=keepdims, stream=stream)
+            return (summed * (1.0 / float(count))).astype(out_dt)
     return array(sops.mean(arr._tensor, axis=axis, keepdims=keepdims), dtype=out_dt)
 
 
@@ -2470,6 +2544,19 @@ def var(
     _ = stream
     arr = _as_array(a)
     eff_ddof: int = ddof if correction is None else correction
+    if not _compiler_config.eager_mode or global_tracing_state.is_tracing:
+        count = _reduction_element_count(arr.shape, axis)
+        if count is not None:
+            arr_f = arr.astype(float32)
+            centered = arr_f - mean(arr_f, axis=axis, keepdims=True)
+            denom = builtins.max(1, count - eff_ddof)
+            return (
+                sum(square(centered), axis=axis, keepdims=keepdims) * (1.0 / float(denom))
+            ).astype(float32)
+        if eff_ddof == 0:
+            arr_f = arr.astype(float32)
+            centered = arr_f - mean(arr_f, axis=axis, keepdims=True)
+            return mean(square(centered), axis=axis, keepdims=keepdims).astype(float32)
     return array(
         sops.variance(arr._tensor, axis=axis, keepdims=keepdims, ddof=eff_ddof),
         dtype=float32,
@@ -3084,9 +3171,19 @@ def expand_dims(
     new_ndim = arr.ndim + len(ax_list)
     norm_axes = sorted(ax if ax >= 0 else new_ndim + ax for ax in ax_list)
     shape = list(arr.shape)
+    tensor = arr._tensor
     for ax in norm_axes:
         shape.insert(ax, 1)
-    return arr.reshape(shape)
+        tensor = require_tensor(sf.expand_dims(tensor, axis=ax), op_name="expand_dims")
+    if builtins.any(isinstance(d, SymbolicDim) for d in shape) and isinstance(
+        tensor.data, ProxyTensor
+    ):
+        exp_shape = tuple(shape)
+        tensor = Tensor(
+            ProxyTensor(str(tensor.data.id), exp_shape, tensor.data.dtype),
+            TensorConfig(exp_shape, tensor.dtype, tensor.device),
+        )
+    return array(tensor, dtype=arr.dtype)
 
 
 def transpose(
@@ -3111,7 +3208,17 @@ def transpose(
     perm: tuple[int, ...] = (
         tuple(reversed(range(arr.ndim))) if axes is None else tuple(int(x) for x in axes)
     )
-    return array(sf.permute(arr._tensor, dims=perm), dtype=arr.dtype)
+    orig_shape = arr.shape
+    tensor = sf.permute(arr._tensor, dims=perm)
+    if builtins.any(isinstance(d, SymbolicDim) for d in orig_shape) and isinstance(
+        tensor.data, ProxyTensor
+    ):
+        perm_shape = tuple(orig_shape[p] for p in perm)
+        tensor = Tensor(
+            ProxyTensor(str(tensor.data.id), perm_shape, tensor.data.dtype),
+            TensorConfig(perm_shape, tensor.dtype, tensor.device),
+        )
+    return array(tensor, dtype=arr.dtype)
 
 
 def permute_dims(
@@ -3175,6 +3282,12 @@ def swapaxes(
     """
     _ = stream
     arr = _as_array(a)
+    if not _compiler_config.eager_mode or global_tracing_state.is_tracing:
+        ax1 = axis1 if axis1 >= 0 else arr.ndim + axis1
+        ax2 = axis2 if axis2 >= 0 else arr.ndim + axis2
+        perm = list(range(arr.ndim))
+        perm[ax1], perm[ax2] = perm[ax2], perm[ax1]
+        return transpose(arr, axes=tuple(perm), stream=stream)
     return array_from_op_value(
         sf.swapaxes(arr._tensor, axis1, axis2),
         dtype=arr.dtype,
@@ -3243,24 +3356,7 @@ def concatenate(
     if len(arrs) == 1:
         return arrs[0].astype(dt)
     tensors = [(x.astype(dt) if x.dtype != dt else x)._tensor for x in arrs]
-    from ml_switcheroo_compiler.tracing import global_tracing_state
-
-    if not global_tracing_state.is_tracing:
-        return array_from_op_value(sops.concatenate(tensors, axis=ax), dtype=dt, op_name="concat")
-    total_len = builtins.sum(x.shape[ax] for x in arrs)
-    ndim = arrs[0].ndim
-    acc: array | None = None
-    offset = 0
-    for x in arrs:
-        x_cast = x.astype(dt) if x.dtype != dt else x
-        cur_len = x_cast.shape[ax]
-        pad_spec = [
-            (offset, total_len - offset - cur_len) if i == ax else (0, 0) for i in range(ndim)
-        ]
-        padded = pad(x_cast, pad_spec, constant_values=0, stream=stream)
-        acc = padded if acc is None else add(acc, padded, stream=stream)
-        offset += cur_len
-    return acc if acc is not None else arrs[0]
+    return array_from_op_value(sops.concatenate(tensors, axis=ax), dtype=dt, op_name="concat")
 
 
 def concat(
@@ -3453,13 +3549,29 @@ def pad(
     """
     _ = stream
     arr = _as_array(a)
-    val_scalar = _as_array(constant_values).item()
-    padded = (
-        pt.pad(arr._tensor, pad_width, mode=mode, constant_values=val_scalar)
-        if mode == "constant"
-        else pt.pad(arr._tensor, pad_width, mode=mode)
+    if mode != "constant":
+        return array_from_op_value(
+            pt.pad(arr._tensor, pad_width, mode=mode), dtype=arr.dtype, op_name="pad"
+        )
+    if isinstance(constant_values, (bool, int, float, complex)):
+        padded = pt.pad(arr._tensor, pad_width, mode=mode, constant_values=constant_values)
+        return array_from_op_value(padded, dtype=arr.dtype, op_name="pad")
+    cv_arr = _as_array(constant_values).astype(arr.dtype)
+    if _compiler_config.eager_mode and not isinstance(cv_arr._tensor.data, ProxyTensor):
+        padded = pt.pad(arr._tensor, pad_width, mode=mode, constant_values=cv_arr.item())
+        return array_from_op_value(padded, dtype=arr.dtype, op_name="pad")
+    zero_padded = array_from_op_value(
+        pt.pad(arr._tensor, pad_width, mode=mode, constant_values=0),
+        dtype=arr.dtype,
+        op_name="pad",
     )
-    return array_from_op_value(padded, dtype=arr.dtype, op_name="pad")
+    ones_arr = arr * array(0, dtype=arr.dtype) + array(1, dtype=arr.dtype)
+    interior_mask = array_from_op_value(
+        pt.pad(ones_arr._tensor, pad_width, mode=mode, constant_values=0),
+        dtype=arr.dtype,
+        op_name="pad_mask",
+    )
+    return zero_padded + (array(1, dtype=arr.dtype) - interior_mask) * cv_arr
 
 
 def roll(
@@ -3857,18 +3969,44 @@ def put_along_axis(
     val_arr = val_raw if val_raw.dtype == arr.dtype else val_raw.astype(arr.dtype)
     arr_target = arr.reshape(-1) if axis is None else arr
     ax = 0 if axis is None else axis
-    from ml_switcheroo_compiler.tracing import global_tracing_state
+    out_arr = array_from_op_value(
+        ix.put_along_axis(arr_target._tensor, idx_arr._tensor, val_arr._tensor, axis=ax),
+        dtype=arr.dtype,
+        op_name="put_along_axis",
+    )
+    if arr_target._sym_shape is not None and len(arr_target._sym_shape) == len(
+        out_arr._tensor.shape
+    ):
+        out_arr._sym_shape = arr_target._sym_shape
+    return out_arr
 
-    if global_tracing_state.is_tracing:
-        return array(
-            sops.get_op("PutAlongAxis")()(
-                arr_target._tensor, idx_arr._tensor, val_arr._tensor, axis=ax
-            ),
-            dtype=arr.dtype,
-        )
-    cloned = arr_target.copy()
-    ix.put_along_axis(cloned._tensor, idx_arr._tensor, val_arr._tensor, axis=ax)
-    return cloned
+
+def _build_dynamic_starts(
+    ndim: int,
+    start_indices: ArrayInput,
+    axes: Sequence[int],
+) -> list[Tensor]:
+    """Build per-axis dynamic start tensors for `dynamic_slice` and `dynamic_update_slice`.
+
+    Args:
+        ndim: Rank of the target array.
+        start_indices: 1D array-like of starting indices corresponding to `axes`.
+        axes: Sequence of target axes.
+
+    Returns:
+        List of per-axis scalar `Tensor`s in eager mode, or a 1-element list holding a stacked
+        1D `(ndim,)` start `Tensor` during tracing for IR `evaluate_graph` compatibility.
+
+    """
+    starts_arr = _as_array(start_indices).astype(int32).reshape(-1)
+    zero_scalar = array(0, dtype=int32)
+    per_axis: list[array] = [zero_scalar for _ in range(ndim)]
+    for pos, ax in enumerate(axes):
+        norm_ax = ax if ax >= 0 else ndim + ax
+        per_axis[norm_ax] = starts_arr[pos]
+    if not _compiler_config.eager_mode or global_tracing_state.is_tracing:
+        return [stack(per_axis, axis=0)._tensor]
+    return [s._tensor for s in per_axis]
 
 
 def slice(
@@ -3894,21 +4032,15 @@ def slice(
     """
     _ = stream
     arr = _as_array(a)
-    starts_arr = _as_array(start_indices).reshape(-1)
-    starts_raw = starts_arr.tolist()
-    starts: list[int] = [
-        int(x.real)
-        for x in (starts_raw if isinstance(starts_raw, list) else [starts_raw])
-        if not isinstance(x, Sequence)
-    ]
-    idx: list[builtins.slice[int | None, int | None, int | None]] = [
-        builtins.slice(0, int(sz)) for sz in slice_size
-    ]
-    for s_val, ax in zip(starts, axes, strict=False):
-        norm_ax = ax if ax >= 0 else arr.ndim + ax
-        sz = int(slice_size[norm_ax])
-        idx[norm_ax] = builtins.slice(s_val, s_val + sz)
-    return arr[tuple(idx)]
+    if arr.ndim == 0:
+        return arr.copy()
+    start_tensors = _build_dynamic_starts(arr.ndim, start_indices, axes)
+    sizes = [int(sz) for sz in slice_size]
+    return array_from_op_value(
+        dynamic_slice(arr._tensor, start_tensors, sizes),
+        dtype=arr.dtype,
+        op_name="slice",
+    )
 
 
 def slice_update(
@@ -3933,24 +4065,18 @@ def slice_update(
 
     """
     _ = stream
-    arr = _as_array(a).copy()
+    arr = _as_array(a)
     upd = _as_array(update).astype(arr.dtype)
-    starts_arr = _as_array(start_indices).reshape(-1)
-    starts_raw = starts_arr.tolist()
-    starts: list[int] = [
-        int(x.real)
-        for x in (starts_raw if isinstance(starts_raw, list) else [starts_raw])
-        if not isinstance(x, Sequence)
-    ]
-    idx: list[builtins.slice[int | None, int | None, int | None]] = [
-        builtins.slice(None) for _ in range(arr.ndim)
-    ]
-    for s_val, ax in zip(starts, axes, strict=False):
-        norm_ax = ax if ax >= 0 else arr.ndim + ax
-        sz = upd.shape[norm_ax] if norm_ax < upd.ndim else 1
-        idx[norm_ax] = builtins.slice(s_val, s_val + sz)
-    arr[tuple(idx)] = upd
-    return arr
+    if arr.ndim == 0:
+        return upd.reshape(())
+    if upd.ndim < arr.ndim:
+        upd = upd.reshape((*upd.shape, *(1 for _ in range(arr.ndim - upd.ndim))))
+    start_tensors = _build_dynamic_starts(arr.ndim, start_indices, axes)
+    return array_from_op_value(
+        dynamic_update_slice(arr._tensor, upd._tensor, start_tensors),
+        dtype=arr.dtype,
+        op_name="slice_update",
+    )
 
 
 def sort(

@@ -7,13 +7,16 @@ import struct
 import types
 from typing import TYPE_CHECKING, Sequence, TypeVar
 
+from ml_switcheroo_compiler.backends.eager_registry import ShapeProtocol
+from ml_switcheroo_compiler.core.config import config as _compiler_config
 from ml_switcheroo_compiler.core.dtype import DType as CDType
 from ml_switcheroo_compiler.core.shape import OpValue
-from ml_switcheroo_compiler.core.tensor import Tensor
+from ml_switcheroo_compiler.core.tensor import Tensor, TensorConfig, ensure_tensor
 import ml_switcheroo_compiler.ops as sops
 import ml_switcheroo_compiler.ops.shape.api as sf
+from ml_switcheroo_compiler.tracing import ProxyTensor, global_tracing_state
 
-from zero_mlx._narrow import array_from_op_value, require_tensor, static_shape_tuple
+from zero_mlx._narrow import SymbolicDim, array_from_op_value, require_tensor, shape_tuple
 
 _EqT = TypeVar("_EqT")
 
@@ -83,25 +86,77 @@ def _infer_scalar_or_seq_dtype(
     return cur_dt
 
 
+def _seq_has_array(
+    val: Scalar | NestedSequence | NestedArraySequence | array | ArrayProtocol,
+) -> bool:
+    """Check whether `val` contains any nested `zero_mlx.array` or backend `ShapeProtocol` element.
+
+    Args:
+        val: Input scalar, nested sequence, or `array`.
+
+    Returns:
+        `True` if any leaf element is an `array` or `ShapeProtocol` buffer.
+
+    """
+    if isinstance(val, (array, ShapeProtocol)):
+        return True
+    if isinstance(val, (bool, int, float, complex, str, ArrayProtocol)):
+        return False
+    return any(_seq_has_array(item) for item in val)
+
+
+def _stack_nested_arrays(
+    val: Sequence[Scalar | NestedSequence | NestedArraySequence | array | ArrayProtocol],
+    target_dt: DType,
+) -> Tensor:
+    """Stack a non-empty nested sequence containing `array` elements via compiler ops without `.tolist()`.
+
+    Args:
+        val: Non-empty sequence of scalars, sub-sequences, or `array` leaves.
+        target_dt: Resolved target MLX `DType`.
+
+    Returns:
+        Stacked compiler `Tensor` with leading axis `len(val)`.
+
+    Raises:
+        ValueError: If sub-elements have inhomogeneous shapes.
+
+    """
+    elem_tensors: list[Tensor] = []
+    first_shape: tuple[int, ...] | None = None
+    for item in val:
+        t_item, _ = _to_tensor(item, dtype=target_dt)
+        cur_shape = shape_tuple(t_item.shape)
+        if first_shape is None:
+            first_shape = cur_shape
+        elif cur_shape != first_shape:
+            raise ValueError("Initialization encountered non-uniform length.")
+        expanded = require_tensor(sf.expand_dims(t_item, axis=0), op_name="array_stack")
+        elem_tensors.append(expanded)
+    return require_tensor(sops.concatenate(elem_tensors, axis=0), op_name="array_stack")
+
+
 def _unwrap_nested_arrays(
     val: Scalar | NestedSequence | NestedArraySequence | array | ArrayProtocol,
 ) -> Scalar | list[Scalar | NestedSequence]:
-    """Recursively convert any nested `zero_mlx.array` elements inside sequences to Python lists/scalars.
+    """Validate uniform lengths and normalize pure-Python scalar/sequence payloads.
 
     Args:
-        val: Input scalar, sequence, or `array`.
+        val: Input scalar, nested sequence, or external `ArrayProtocol`.
 
     Returns:
-        Pure Python scalar or nested list representation.
+        Pure Python scalar or uniform nested list representation.
 
     Raises:
         ValueError: If sub-sequences have inhomogeneous lengths.
 
     """
-    if isinstance(val, (array, ArrayProtocol)):
+    if isinstance(val, ArrayProtocol):
         return val.tolist()
     if isinstance(val, (bool, int, float, complex)):
         return val
+    if isinstance(val, (array, str)):
+        raise ValueError("Cannot unwrap array or string as nested scalar sequence.")
     converted: list[Scalar | NestedSequence] = [_unwrap_nested_arrays(x) for x in val]
     if converted and any(isinstance(x, list) for x in converted):
         if not all(isinstance(x, list) for x in converted):
@@ -113,8 +168,150 @@ def _unwrap_nested_arrays(
     return converted
 
 
+def _restore_getitem_symbolic_dims(
+    src_shape: tuple[int, ...],
+    idx: IndexLike | list[int],
+    out_t: Tensor,
+) -> Tensor:
+    """Preserve untouched `SymbolicDim` entries on `out_t` after slice/ellipsis/newaxis indexing.
+
+    Args:
+        src_shape: Source `array.shape` containing at least one `SymbolicDim`.
+        idx: Original index specification passed to `array.__getitem__`.
+        out_t: Resulting `ProxyTensor`-backed compiler `Tensor`.
+
+    Returns:
+        Updated compiler `Tensor` with untouched symbolic dimension names restored.
+
+    """
+    if isinstance(idx, (list, array)):
+        return out_t
+    raw_items = idx if isinstance(idx, tuple) else (idx,)
+    n_non_none = sum(1 for e in raw_items if e is not Ellipsis and e is not None)
+    expanded: list[int | slice[int | None, int | None, int | None] | None] = []
+    for elem in raw_items:
+        if isinstance(elem, (list, array)):
+            return out_t
+        if elem is Ellipsis:
+            fill = max(0, len(src_shape) - n_non_none)
+            expanded.extend(slice(None) for _ in range(fill))
+        elif elem is None or isinstance(elem, slice):
+            expanded.append(elem)
+        else:
+            expanded.append(int(elem))
+    while len(expanded) - sum(1 for e in expanded if e is None) < len(src_shape):
+        expanded.append(slice(None))
+
+    out_raw = tuple(out_t.shape)
+    rebuilt_proxy: list[int] = []
+    src_pos = 0
+    out_pos = 0
+    has_sym = False
+    for item in expanded:
+        if item is None:
+            rebuilt_proxy.append(1)
+            out_pos += 1
+        elif isinstance(item, int):
+            src_pos += 1
+        else:
+            src_d = src_shape[src_pos] if src_pos < len(src_shape) else 1
+            if (
+                isinstance(src_d, SymbolicDim)
+                and item.start is None
+                and item.stop is None
+                and item.step in (None, 1)
+            ):
+                rebuilt_proxy.append(src_d)
+                has_sym = True
+            else:
+                rebuilt_proxy.extend(shape_tuple((out_raw[min(out_pos, len(out_raw) - 1)],)))
+            src_pos += 1
+            out_pos += 1
+    if not has_sym or len(rebuilt_proxy) != len(out_raw) or not isinstance(out_t.data, ProxyTensor):
+        return out_t
+    proxy_tuple = tuple(rebuilt_proxy)
+    meta_tuple: tuple[int, ...] = tuple(int(d) for d in proxy_tuple)
+    node_id = str(out_t.data.id)
+    active_g = global_tracing_state.active_graph
+    if active_g is not None and node_id in active_g.nodes:
+        active_g.nodes[node_id].shape_metadata = meta_tuple
+    return Tensor(
+        ProxyTensor(node_id, proxy_tuple, out_t.data.dtype),
+        TensorConfig(proxy_tuple, out_t.dtype, out_t.device),
+    )
+
+
+def _resolve_reshape_with_symbolic(
+    src_shape: tuple[int, ...],
+    req_shape: tuple[int, ...],
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+    """Resolve `-1` in `req_shape` while preserving `SymbolicDim` entries and computing IR `newshape`.
+
+    Args:
+        src_shape: Source array shape (may contain `SymbolicDim` entries).
+        req_shape: Requested reshape dimensions (may contain `SymbolicDim` and at most one `-1`).
+
+    Returns:
+        Triple `(resolved_shape, call_newshape, runtime_newshape)` where `resolved_shape`
+        preserves `SymbolicDim` instances, `call_newshape` passes positive sentinel ints to
+        `sf.reshape`, and `runtime_newshape` places `-1` at a single symbolic dimension for
+        runtime `evaluate_graph` execution.
+
+    """
+    has_sym_src = any(isinstance(d, SymbolicDim) for d in src_shape)
+    has_sym_req = any(isinstance(d, SymbolicDim) for d in req_shape)
+    if not has_sym_src and not has_sym_req:
+        plain = tuple(int(d) for d in req_shape)
+        return plain, plain, plain
+
+    resolved_list: list[int] = list(req_shape)
+    if -1 in req_shape:
+        neg_idx = req_shape.index(-1)
+        remaining_src_syms: list[SymbolicDim] = [d for d in src_shape if isinstance(d, SymbolicDim)]
+        src_concrete_prod: int = math.prod(
+            int(d) for d in src_shape if not isinstance(d, SymbolicDim)
+        )
+        req_concrete_prod: int = 1
+        unmatched_req_syms: int = 0
+        for i, d in enumerate(req_shape):
+            if i == neg_idx:
+                continue
+            if isinstance(d, SymbolicDim):
+                match_idx = next(
+                    (idx for idx, sd in enumerate(remaining_src_syms) if sd.symbol == d.symbol),
+                    None,
+                )
+                if match_idx is not None:
+                    remaining_src_syms.pop(match_idx)
+                else:
+                    unmatched_req_syms += 1
+            else:
+                req_concrete_prod *= int(d)
+        if (
+            len(remaining_src_syms) == 1
+            and unmatched_req_syms == 0
+            and src_concrete_prod == req_concrete_prod
+        ):
+            resolved_list[neg_idx] = remaining_src_syms[0]
+        else:
+            total_sentinel = math.prod(int(d) for d in src_shape)
+            known_req_sentinel = math.prod(int(d) for i, d in enumerate(req_shape) if i != neg_idx)
+            resolved_list[neg_idx] = max(1, total_sentinel // max(1, known_req_sentinel))
+
+    resolved_tuple = tuple(resolved_list)
+    call_newshape = tuple(max(1, int(d)) if d == -1 else int(d) for d in resolved_tuple)
+    sym_count = sum(1 for d in resolved_tuple if isinstance(d, SymbolicDim))
+    if sym_count == 1 and -1 not in resolved_tuple:
+        runtime_newshape = tuple(
+            -1 if isinstance(d, SymbolicDim) else int(d) for d in resolved_tuple
+        )
+    else:
+        runtime_newshape = call_newshape
+    return resolved_tuple, call_newshape, runtime_newshape
+
+
 def _to_tensor(
-    x: ArrayInput | Tensor,
+    x: ArrayInput | Tensor | ShapeProtocol,
     dtype: DTypeLike = None,
 ) -> tuple[Tensor, DType]:
     """Convert an `ArrayInput` or `Tensor` into a `(Tensor, DType)` pair.
@@ -133,7 +330,7 @@ def _to_tensor(
     if isinstance(x, array):
         target_dt: DType = resolve_dtype(dtype, default=x.dtype)
         return (
-            (sops.cast(x._tensor, to_switcheroo_dtype(target_dt)), target_dt)
+            (sops.cast(x._tensor, dtype=to_switcheroo_dtype(target_dt)), target_dt)
             if target_dt != x.dtype
             else (x._tensor, target_dt)
         )
@@ -147,6 +344,20 @@ def _to_tensor(
     if isinstance(x, MlxArrayConvertible):
         arr_conv: array = x.__mlx_array__()
         return _to_tensor(arr_conv, dtype=dtype)
+
+    if isinstance(x, ShapeProtocol):
+        ensured = ensure_tensor(x)
+        ens_mlx = to_mlx_dtype(ensured.dtype)
+        def_dt = (
+            DType.float32
+            if ens_mlx == DType.float64
+            else (DType.complex64 if ens_mlx == DType.complex128 else ens_mlx)
+        )
+        target_dt = resolve_dtype(dtype, default=def_dt)
+        sw_target = to_switcheroo_dtype(target_dt)
+        if ensured.dtype != sw_target:
+            ensured = sops.cast(ensured, dtype=sw_target)
+        return ensured, target_dt
 
     if isinstance(x, ArrayProtocol):
         arr_dt = _infer_scalar_or_seq_dtype(x)
@@ -170,6 +381,8 @@ def _to_tensor(
 
     inferred_dt: DType = _infer_scalar_or_seq_dtype(x)
     target_dt = resolve_dtype(dtype, default=inferred_dt)
+    if isinstance(x, (list, tuple)) and len(x) > 0 and _seq_has_array(x):
+        return _stack_nested_arrays(x, target_dt), target_dt
     clean_data = _unwrap_nested_arrays(x)
     sw_dt: CDType = to_switcheroo_dtype(target_dt)
     tensor: Tensor = sops.array(clean_data, dtype=sw_dt)
@@ -181,7 +394,7 @@ class array:
 
     def __init__(
         self,
-        data: ArrayInput | Tensor,
+        data: ArrayInput | Tensor | ShapeProtocol,
         dtype: DTypeLike = None,
     ) -> None:
         """Initialize an `array` from scalar, sequence, `array`, or compiler `Tensor`.
@@ -192,6 +405,31 @@ class array:
 
         """
         tensor, resolved_dt = _to_tensor(data, dtype=dtype)
+        inherited_sym: tuple[int, ...] | None = data._sym_shape if isinstance(data, array) else None
+        raw_cand = (
+            tensor.data.shape
+            if isinstance(tensor.data, ProxyTensor) and len(tensor.data.shape) == len(tensor.shape)
+            else tensor.shape
+        )
+        raw_shp = tuple(d for d in raw_cand if d is not None)
+        if inherited_sym is not None and len(inherited_sym) == len(tensor.shape):
+            self._sym_shape: tuple[int, ...] | None = inherited_sym
+        elif isinstance(tensor.data, ProxyTensor) and any(
+            isinstance(d, SymbolicDim) or not isinstance(d, int) for d in raw_shp
+        ):
+            sym_shp = shape_tuple(raw_shp)
+            int_shp = tuple(int(d) for d in sym_shp)
+            nid = str(tensor.data.id)
+            active_g = global_tracing_state.active_graph
+            if active_g is not None and nid in active_g.nodes:
+                active_g.nodes[nid].shape_metadata = int_shp
+            tensor = Tensor(
+                ProxyTensor(nid, int_shp, tensor.data.dtype),
+                TensorConfig(int_shp, tensor.dtype, tensor.device),
+            )
+            self._sym_shape = sym_shp
+        else:
+            self._sym_shape = None
         self._tensor: Tensor = tensor
         self._original_dtype: DType = resolved_dt
 
@@ -954,10 +1192,17 @@ class array:
         """
         _ = stream
         resolved: DType = resolve_dtype(dtype, default=self.dtype)
-        return array(
+        if resolved == self.dtype and (
+            not _compiler_config.eager_mode or global_tracing_state.is_tracing
+        ):
+            return self
+        out = array(
             sops.cast(self._tensor, dtype=to_switcheroo_dtype(resolved)),
             dtype=resolved,
         )
+        if self._sym_shape is not None and len(self._sym_shape) == len(out._tensor.shape):
+            out._sym_shape = self._sym_shape
+        return out
 
     def reshape(self, *shape: int | Sequence[int]) -> array:
         """Return an array with the same data reshaped to `shape`.
@@ -969,12 +1214,31 @@ class array:
             Reshaped `array`.
 
         """
-        target_shape: tuple[int, ...]
+        raw_target: tuple[int, ...]
         if len(shape) == 1 and isinstance(shape[0], Sequence):
-            target_shape = tuple(int(s) for s in shape[0])
+            raw_target = tuple(s if isinstance(s, SymbolicDim) else int(s) for s in shape[0])
         else:
-            target_shape = tuple(int(s) for s in shape if isinstance(s, int))
-        return array(sf.reshape(self._tensor, target_shape), dtype=self.dtype)
+            raw_target = tuple(
+                s if isinstance(s, SymbolicDim) else int(s) for s in shape if isinstance(s, int)
+            )
+        resolved_target, call_newshape, runtime_newshape = _resolve_reshape_with_symbolic(
+            self.shape, raw_target
+        )
+        res_t = sf.reshape(self._tensor, call_newshape)
+        if any(isinstance(d, SymbolicDim) for d in resolved_target) and isinstance(
+            res_t.data, ProxyTensor
+        ):
+            meta_shape: tuple[int, ...] = tuple(int(d) for d in resolved_target)
+            node_id = str(res_t.data.id)
+            active_g = global_tracing_state.active_graph
+            if active_g is not None and node_id in active_g.nodes:
+                active_g.nodes[node_id].shape_metadata = meta_shape
+                active_g.nodes[node_id].attributes["newshape"] = runtime_newshape
+            res_t = Tensor(
+                ProxyTensor(node_id, resolved_target, res_t.data.dtype),
+                TensorConfig(resolved_target, res_t.dtype, res_t.device),
+            )
+        return array(res_t, dtype=self.dtype)
 
     def squeeze(self, axis: AxesLike = None, *, stream: StreamOrDevice = None) -> array:
         """Remove single-dimensional axes from the array shape.
@@ -990,14 +1254,31 @@ class array:
         _ = stream
         axes_tuple: tuple[int, ...]
         if axis is None:
-            axes_tuple = tuple(i for i, s in enumerate(self.shape) if s == 1)
+            axes_tuple = tuple(
+                i for i, s in enumerate(self.shape) if s == 1 and not isinstance(s, SymbolicDim)
+            )
         elif isinstance(axis, int):
             axes_tuple = (axis,)
         else:
             axes_tuple = tuple(axis)
+        orig_shape = self.shape
+        removed_set = {a if a >= 0 else len(orig_shape) + a for a in axes_tuple}
+        expected_shape = tuple(d for i, d in enumerate(orig_shape) if i not in removed_set)
         tensor = self._tensor
-        for a in reversed(sorted(axes_tuple)):
+        for a in reversed(sorted(removed_set)):
             tensor = require_tensor(sf.squeeze(tensor, axis=a), op_name="squeeze")
+        if any(isinstance(d, SymbolicDim) for d in expected_shape) and isinstance(
+            tensor.data, ProxyTensor
+        ):
+            meta_sq: tuple[int, ...] = tuple(int(d) for d in expected_shape)
+            node_id = str(tensor.data.id)
+            active_g = global_tracing_state.active_graph
+            if active_g is not None and node_id in active_g.nodes:
+                active_g.nodes[node_id].shape_metadata = meta_sq
+            tensor = Tensor(
+                ProxyTensor(node_id, expected_shape, tensor.data.dtype),
+                TensorConfig(expected_shape, tensor.dtype, tensor.device),
+            )
         return array(tensor, dtype=self.dtype)
 
     def tolist(self) -> Scalar | list[Scalar | NestedSequence]:
@@ -1141,7 +1422,12 @@ class array:
         else:
             idx_unwrapped = idx
 
-        return array(self._tensor[idx_unwrapped], dtype=self.dtype)
+        out_t = self._tensor[idx_unwrapped]
+        if any(isinstance(d, SymbolicDim) for d in self.shape) and isinstance(
+            out_t.data, ProxyTensor
+        ):
+            out_t = _restore_getitem_symbolic_dims(self.shape, idx, out_t)
+        return array(out_t, dtype=self.dtype)
 
     def __setitem__(self, idx: IndexLike | list[int], value: ArrayInput) -> None:
         """Update elements at `idx` in-place.
@@ -1195,7 +1481,10 @@ class array:
             Copied `array`.
 
         """
-        return array(self.tolist(), dtype=self.dtype)
+        return array(
+            sops.cast(self._tensor, dtype=to_switcheroo_dtype(self.dtype)),
+            dtype=self.dtype,
+        )
 
     def __copy__(self) -> array:
         """Support shallow copy via `copy.copy()`.
@@ -1217,6 +1506,8 @@ class array:
 
         """
         _ = memo
+        if not _compiler_config.eager_mode or global_tracing_state.is_tracing:
+            return array(self._tensor, dtype=self.dtype)
         return self.copy()
 
     @property
@@ -1227,7 +1518,7 @@ class array:
             Shape tuple.
 
         """
-        return static_shape_tuple(self._tensor.shape)
+        return self._sym_shape if self._sym_shape is not None else shape_tuple(self._tensor.shape)
 
     @property
     def size(self) -> int:
@@ -1411,7 +1702,7 @@ class array:
         """
         _ = stream
         resolved = resolve_dtype(dtype, default=self.dtype)
-        return array(self.tolist(), dtype=resolved)
+        return array(sops.bitcast(self._tensor, to_switcheroo_dtype(resolved)), dtype=resolved)
 
     def abs(self, *, stream: StreamOrDevice = None) -> array:
         """Return the element-wise absolute value of the array.

@@ -25,7 +25,9 @@ from ml_switcheroo_compiler.contracts.frontend_dialect import TensorTree
 from ml_switcheroo_compiler.core.device import Device as CompilerDevice
 from ml_switcheroo_compiler.core.device import DeviceType as CompilerDeviceType
 from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
-from ml_switcheroo_ir import OpName
+from ml_switcheroo_compiler.core.tensor import TensorConfig
+from ml_switcheroo_compiler.tracing import ProxyTensor, global_tracing_state
+from ml_switcheroo_ir import DType as IrDType, LogicalGraph, OpName
 from ml_switcheroo_ir.typeclasses import (
     Codec,
     CodecError,
@@ -43,6 +45,7 @@ from ml_switcheroo_ir.typeclasses import (
     Validation,
 )
 
+from zero_mlx._narrow import SymbolicDim
 from zero_mlx._types import PyTree
 from zero_mlx.array import array
 from zero_mlx.device import Device, DeviceType
@@ -56,6 +59,7 @@ from zero_mlx.dtypes import (
 from zero_mlx.mlx_random import key as prng_key
 from zero_mlx.mlx_random import split as prng_split
 from zero_mlx.nn.base import CallableModuleProtocol, Module
+from zero_mlx.nn.normalization import _allow_traced_buffer_mutation
 import zero_mlx.ops as mx_ops
 
 
@@ -384,6 +388,137 @@ def _tensor_tree_to_pytree(tree: TensorTree) -> PyTree:
     return [_tensor_tree_to_pytree(item) for item in tree]
 
 
+def _wrap_traced_input_tensor(t: Tensor) -> array:
+    """Wrap a compiler `Tensor` into a `zero_mlx.array`, lifting any string symbolic dims to `SymbolicDim`.
+
+    Args:
+        t: Canonical input `Tensor` passed to `pure_forward`.
+
+    Returns:
+        Wrapped `zero_mlx.array` whose `ProxyTensor` carries `SymbolicDim` integer sentinels.
+
+    """
+    mlx_dt = to_mlx_dtype(t.dtype)
+    if isinstance(t.data, ProxyTensor) and any(not isinstance(d, int) for d in t.shape):
+        sym_dims: tuple[int, ...] = tuple(
+            d if isinstance(d, int) else SymbolicDim(str(d), sentinel=2) for d in t.shape
+        )
+        node_id = str(t.data.id)
+        lifted = Tensor(
+            ProxyTensor(node_id, sym_dims, t.data.dtype),
+            TensorConfig(sym_dims, t.dtype, t.device),
+        )
+        return array(lifted, dtype=mlx_dt)
+    return array(t, dtype=mlx_dt)
+
+
+def _canonicalize_traced_graph_nodes(graph: LogicalGraph) -> None:
+    """Canonicalize compiler-emitted `LogicalNode` op names and attributes to grounded IR schema spellings.
+
+    Args:
+        graph: Active traced `LogicalGraph` whose nodes are normalized in-place before verification.
+
+    """
+    op_renames: dict[str, str] = {
+        "Matmul": "MatMul",
+        "TrueDivide": "Div",
+        "Divide": "Div",
+        "Negative": "Neg",
+        "Power": "Pow",
+        "Take": "Gather",
+        "ExpandDims": "Unsqueeze",
+        "Concatenate": "Concat",
+    }
+    onnx_dtype_codes: dict[str, int] = {
+        "float32": 1,
+        "uint8": 2,
+        "int8": 3,
+        "uint16": 4,
+        "int16": 5,
+        "int32": 6,
+        "int64": 7,
+        "bool": 9,
+        "bool_": 9,
+        "float16": 10,
+        "float64": 11,
+        "uint32": 12,
+        "uint64": 13,
+        "complex64": 14,
+        "complex128": 15,
+        "bfloat16": 16,
+    }
+    unary_reductions: dict[str, str] = {
+        "Sum": "ReduceSum",
+        "Mean": "ReduceMean",
+        "Max": "ReduceMax",
+        "Min": "ReduceMin",
+        "Prod": "ReduceProd",
+    }
+    for node in graph.nodes.values():
+        if node.op_type in op_renames:
+            node.op_type = op_renames[node.op_type]
+        elif node.op_type in unary_reductions and len(node.inputs) == 1:
+            node.op_type = unary_reductions[node.op_type]
+            node.attributes.pop("dtype", None)
+            raw_ax = node.attributes.pop("axis", None)
+            if isinstance(raw_ax, int) and not isinstance(raw_ax, bool):
+                node.attributes["axes"] = [raw_ax]
+            elif isinstance(raw_ax, (list, tuple)):
+                node.attributes["axes"] = list(raw_ax)
+            node.attributes["keepdims"] = 1 if bool(node.attributes.get("keepdims", False)) else 0
+
+        if node.op_type == "Cast" and "to" not in node.attributes:
+            raw_dt = node.attributes.pop("dtype", "float32")
+            dt_str = (
+                raw_dt.value
+                if isinstance(raw_dt, (CompilerDType, IrDType, DType))
+                else str(raw_dt).lower().split(".")[-1]
+            )
+            node.attributes["to"] = onnx_dtype_codes.get(dt_str, 1)
+        elif node.op_type == "Reshape" and "newshape" in node.attributes:
+            new_shp = node.attributes.pop("newshape")
+            node.attributes["shape"] = new_shp
+        elif node.op_type in ("Squeeze", "Unsqueeze") and "axis" in node.attributes:
+            sq_ax = node.attributes.pop("axis")
+            node.attributes["axes"] = (
+                [sq_ax] if isinstance(sq_ax, int) and not isinstance(sq_ax, bool) else sq_ax
+            )
+
+
+def _extract_non_trainable_list(
+    all_list: Sequence[PyTree],
+    trainable_list: Sequence[PyTree],
+) -> list[PyTree]:
+    """Extract non-trainable subtrees from aligned container sequences `all_list` and `trainable_list`.
+
+    Args:
+        all_list: Sequence from `mod.parameters()`.
+        trainable_list: Sequence from `mod.trainable_parameters()`.
+
+    Returns:
+        Aligned list containing non-trainable subtrees if any element holds non-trainable buffers,
+        else an empty list.
+
+    """
+    out_items: list[PyTree] = []
+    has_any = False
+    for idx, val in enumerate(all_list):
+        tr_sub: PyTree = trainable_list[idx] if idx < len(trainable_list) else {}
+        if isinstance(val, dict) and isinstance(tr_sub, dict):
+            sub_buf = _extract_non_trainable_pytree(val, tr_sub)
+            if sub_buf:
+                has_any = True
+            out_items.append(sub_buf)
+        elif isinstance(val, (list, tuple)) and isinstance(tr_sub, (list, tuple)):
+            sub_list = _extract_non_trainable_list(val, tr_sub)
+            if sub_list:
+                has_any = True
+            out_items.append(sub_list)
+        else:
+            out_items.append({})
+    return out_items if has_any else []
+
+
 def _extract_non_trainable_pytree(
     all_params: dict[str, PyTree],
     trainable_params: dict[str, PyTree],
@@ -408,6 +543,10 @@ def _extract_non_trainable_pytree(
                 sub_buf = _extract_non_trainable_pytree(val, tr_sub)
                 if sub_buf:
                     buffers[k] = sub_buf
+            elif isinstance(val, (list, tuple)) and isinstance(tr_sub, (list, tuple)):
+                sub_list = _extract_non_trainable_list(val, tr_sub)
+                if sub_list:
+                    buffers[k] = sub_list
     return buffers
 
 
@@ -443,7 +582,7 @@ def functionalize_mlx_module(
     def _clone_with_trees(
         new_trainable: TensorTree,
         new_buffers: TensorTree,
-    ) -> CallableModuleProtocol:
+    ) -> Module:
         """Clone `mod` and apply `new_buffers` and `new_trainable` without mutating `mod`.
 
         Args:
@@ -451,10 +590,10 @@ def functionalize_mlx_module(
             new_buffers: Non-trainable buffer `TensorTree`.
 
         Returns:
-            Cloned callable `Module` instance populated with the provided trees.
+            Cloned `Module` instance populated with the provided trees.
 
         """
-        cloned = copy.deepcopy(mod)
+        cloned: Module = copy.deepcopy(mod)
         buf_py = _tensor_tree_to_pytree(new_buffers)
         if isinstance(buf_py, dict) and buf_py:
             cloned.update(buf_py, strict=False)
@@ -478,7 +617,6 @@ def functionalize_mlx_module(
 
         """
         cloned_mod = _clone_with_trees(new_trainable, new_buffers)
-        assert isinstance(cloned_mod, Module)
         return Ok(cloned_mod)
 
     def _pure_forward(
@@ -498,9 +636,11 @@ def functionalize_mlx_module(
 
         """
         rebuilt_mod = _clone_with_trees(params_in, buffers_in)
-        assert isinstance(rebuilt_mod, Module)
-        mlx_inputs = tuple(array(t, dtype=to_mlx_dtype(t.dtype)) for t in inputs)
-        raw_out = rebuilt_mod(*mlx_inputs)
+        mlx_inputs = tuple(_wrap_traced_input_tensor(t) for t in inputs)
+        with _allow_traced_buffer_mutation():
+            raw_out = rebuilt_mod._call_forward(*mlx_inputs)
+        if global_tracing_state.active_graph is not None:
+            _canonicalize_traced_graph_nodes(global_tracing_state.active_graph)
         out_tree: TensorTree = (
             tuple(item._tensor for item in raw_out)
             if isinstance(raw_out, tuple)

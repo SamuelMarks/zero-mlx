@@ -30,6 +30,45 @@ if TYPE_CHECKING:
 DimensionEntry = int | str | CompilerSymNode | CompilerSymInt | IrSymNode | IrSymInt
 
 
+class SymbolicDim(int):
+    """Symbolic tensor dimension subtype of `int` preserving its symbolic expression name."""
+
+    symbol: str
+
+    def __new__(cls, symbol: str, sentinel: int = 2) -> SymbolicDim:
+        """Construct a `SymbolicDim` holding `symbol` with a non-unit positive integer sentinel.
+
+        Args:
+            symbol: Symbolic dimension identifier or expression string.
+            sentinel: Nominal positive integer backing value (defaults to `2`).
+
+        Returns:
+            `SymbolicDim` instance carrying `symbol`.
+
+        """
+        inst = super().__new__(cls, sentinel)
+        inst.symbol = symbol
+        return inst
+
+    def __str__(self) -> str:
+        """Return the symbolic dimension identifier string.
+
+        Returns:
+            Symbolic dimension name.
+
+        """
+        return self.symbol
+
+    def __repr__(self) -> str:
+        """Return a developer representation of the symbolic dimension.
+
+        Returns:
+            Formatted `SymbolicDim(...)` string.
+
+        """
+        return f"SymbolicDim({self.symbol!r})"
+
+
 def narrow_compiler_tensor(
     val: OpValue,
     op_name: str = "compiler_op",
@@ -48,6 +87,8 @@ def narrow_compiler_tensor(
 
     if isinstance(val, Tensor):
         return Ok(val)
+    if isinstance(val, ShapeProtocol):
+        return Ok(ensure_tensor(val))
     if isinstance(val, ArrayProtocol):
         return Ok(sops.array(val.tolist()))
     if isinstance(val, (int, float, bool, complex, list, tuple)):
@@ -183,6 +224,12 @@ def narrow_static_dim(dim: DimensionEntry) -> Result[ZeroMlxDomainError, int]:
     """
     if isinstance(dim, bool):
         return Err(ShapeBroadcastFault(shapes=(), reason=f"Boolean dimension {dim!r} is invalid"))
+    if isinstance(dim, SymbolicDim):
+        return Err(
+            ShapeBroadcastFault(
+                shapes=(), reason=f"Symbolic dimension {dim.symbol!r} is non-static"
+            )
+        )
     if isinstance(dim, int):
         return Ok(dim)
     if isinstance(dim, str):
@@ -192,7 +239,12 @@ def narrow_static_dim(dim: DimensionEntry) -> Result[ZeroMlxDomainError, int]:
             return Err(
                 ShapeBroadcastFault(shapes=(), reason=f"Symbolic dimension {dim!r} is non-static")
             )
-    return Ok(int(dim.eval({})))
+    try:
+        return Ok(int(dim.eval({})))
+    except (KeyError, ValueError, TypeError):
+        return Err(
+            ShapeBroadcastFault(shapes=(), reason=f"Symbolic dimension {dim!r} is non-static")
+        )
 
 
 def static_shape_tuple(dims: Sequence[DimensionEntry]) -> tuple[int, ...]:
@@ -206,6 +258,31 @@ def static_shape_tuple(dims: Sequence[DimensionEntry]) -> tuple[int, ...]:
 
     """
     return tuple(raise_mlx_boundary(narrow_static_dim(d)) for d in dims)
+
+
+def shape_tuple(dims: Sequence[DimensionEntry]) -> tuple[int, ...]:
+    """Convert compiler or IR dimension entries into a `tuple[int, ...]`, preserving symbolic dims as `SymbolicDim`.
+
+    Args:
+        dims: Sequence of concrete or symbolic dimension entries.
+
+    Returns:
+        Tuple of concrete `int` and symbolic `SymbolicDim` entries.
+
+    """
+    out: list[int] = []
+    for d in dims:
+        if isinstance(d, SymbolicDim):
+            out.append(d)
+            continue
+        static_res = narrow_static_dim(d)
+        if isinstance(static_res, Ok):
+            out.append(static_res.value)
+        elif isinstance(d, bool):
+            raise_mlx_boundary(static_res)
+        else:
+            out.append(SymbolicDim(str(d)))
+    return tuple(out)
 
 
 def array_from_op_value(
@@ -271,12 +348,9 @@ def array_from_interpreter_value(
         Constructed `zero_mlx.array` instance.
 
     """
-    from zero_mlx._types import ArrayProtocol
     from zero_mlx.array import array
 
     if isinstance(val, Tensor):
-        return array(val, dtype=dtype)
-    if isinstance(val, ArrayProtocol):
         return array(val, dtype=dtype)
     if isinstance(val, ShapeProtocol):
         return array(ensure_tensor(val), dtype=dtype)
@@ -295,18 +369,17 @@ def array_from_pytree_leaf(leaf: PyTree, op_name: str = "pytree_leaf") -> array:
 
     """
     from zero_mlx.array import array
+    import zero_mlx.ops as mx_ops
 
     if isinstance(leaf, array):
         return leaf
     if isinstance(leaf, (int, float, bool, complex)):
         return array(leaf)
     if isinstance(leaf, (list, tuple)):
-        nested: list[Scalar | NestedSequence] = []
-        for item in leaf:
-            sub_arr = array_from_pytree_leaf(item, op_name=op_name)
-            raw = sub_arr.tolist()
-            nested.append(raw)
-        return array(nested)
+        if not leaf:
+            return array([])
+        sub_arrs = [array_from_pytree_leaf(item, op_name=op_name) for item in leaf]
+        return mx_ops.stack(sub_arrs, axis=0)
     raise raise_mlx_boundary(
         Err(
             TensorNarrowingFault(
@@ -320,6 +393,7 @@ def array_from_pytree_leaf(leaf: PyTree, op_name: str = "pytree_leaf") -> array:
 
 __all__ = [
     "DimensionEntry",
+    "SymbolicDim",
     "array_from_interpreter_value",
     "array_from_op_value",
     "array_from_pytree_leaf",
@@ -330,5 +404,6 @@ __all__ = [
     "require_tensor",
     "require_tensor_pair",
     "require_tensor_triple",
+    "shape_tuple",
     "static_shape_tuple",
 ]

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import itertools
 from typing import Sequence
 
+from ml_switcheroo_compiler.core.config import config as _compiler_config
+from ml_switcheroo_compiler.core.tensor import Tensor, TensorConfig
 import ml_switcheroo_compiler.ops as sops
 import ml_switcheroo_compiler.ops.shape.api as sf
+from ml_switcheroo_compiler.tracing import ProxyTensor, global_tracing_state
 
-from zero_mlx._narrow import array_from_op_value
+from zero_mlx._narrow import SymbolicDim, array_from_op_value
 from zero_mlx._types import ArrayInput, DTypeLike, StreamOrDevice
 from zero_mlx.array import _to_tensor, array
 from zero_mlx.dtypes import DType, float32, resolve_dtype, to_switcheroo_dtype, uint32
@@ -55,6 +59,120 @@ def _dilate_spatial_1d(arr: array, dilation: int, axis: int) -> array:
     return res if res.shape[axis] == new_len else res
 
 
+def _traced_conv_nd(
+    x_b: array,
+    w_arr: array,
+    strides: tuple[int, ...],
+    pad_pairs: Sequence[tuple[int, int]],
+    dilations: tuple[int, ...],
+    groups: int,
+) -> array:
+    """Lower traced 1D/2D/3D NHWC convolution via zero-border `Concat`, strided `Slice`, `MatMul`, and `Add`.
+
+    Args:
+        x_b: Batched channels-last input `array` of shape `(N, *spatial_in, C_in)`.
+        w_arr: Filter `array` of shape `(C_out, *kernel_spatial, C_in / groups)`.
+        strides: Spatial stride tuple of length `spatial_rank`.
+        pad_pairs: Sequence of `(pad_lo, pad_hi)` spatial padding pairs.
+        dilations: Kernel dilation tuple of length `spatial_rank`.
+        groups: Number of channel groups (`>= 1`).
+
+    Returns:
+        Convolved `array` of shape `(N, *spatial_out, C_out)` preserving any `SymbolicDim` batch axis.
+
+    """
+    import zero_mlx.ops as _ops
+
+    spatial_rank = len(strides)
+    x_pad = x_b
+    for i, (pad_lo, pad_hi) in enumerate(pad_pairs):
+        if pad_lo > 0 or pad_hi > 0:
+            ax = 1 + i
+            sl_unit = tuple(
+                slice(0, 1) if d_ax == ax else slice(None) for d_ax in range(x_pad.ndim)
+            )
+            zero_unit = x_pad[sl_unit] * array(0.0, dtype=x_pad.dtype)
+            parts: list[array] = [
+                *(zero_unit for _ in range(pad_lo)),
+                x_pad,
+                *(zero_unit for _ in range(pad_hi)),
+            ]
+            x_pad = _ops.concatenate(parts, axis=ax)
+
+    k_spatial: list[int] = [int(w_arr.shape[1 + i]) for i in range(spatial_rank)]
+    out_spatial: list[int] = []
+    for i in range(spatial_rank):
+        padded_len = int(x_pad.shape[1 + i])
+        eff_k = (k_spatial[i] - 1) * dilations[i] + 1
+        out_spatial.append(max(0, (padded_len - eff_k) // strides[i] + 1))
+
+    tap_coords: list[tuple[int, ...]] = list(
+        itertools.product(*(range(k_len) for k_len in k_spatial))
+    )
+    eff_groups = max(1, groups)
+    c_in_g = int(x_pad.shape[-1]) // eff_groups
+    c_out_g = int(w_arr.shape[0]) // eff_groups
+    group_outs: list[array] = []
+    for g in range(eff_groups):
+        if eff_groups == 1:
+            x_g = x_pad
+            w_g = w_arr
+        else:
+            sl_xg = (
+                *(slice(None) for _ in range(spatial_rank + 1)),
+                slice(g * c_in_g, (g + 1) * c_in_g),
+            )
+            x_g = x_pad[sl_xg]
+            w_g = w_arr[g * c_out_g : (g + 1) * c_out_g]
+
+        def _tap_contrib(
+            tap: tuple[int, ...],
+            xg_arr: array = x_g,
+            wg_arr: array = w_g,
+        ) -> array:
+            """Compute single kernel-tap slice-and-matmul contribution.
+
+            Args:
+                tap: Spatial kernel coordinate tuple.
+                xg_arr: Group-sliced padded input tensor.
+                wg_arr: Group-sliced kernel weight tensor.
+
+            Returns:
+                Contracted tap activation `array`.
+
+            """
+            spatial_slices = tuple(
+                slice(
+                    tap[i] * dilations[i],
+                    tap[i] * dilations[i]
+                    + ((out_spatial[i] - 1) * strides[i] + 1 if out_spatial[i] > 0 else 0),
+                    strides[i],
+                )
+                for i in range(spatial_rank)
+            )
+            x_patch = xg_arr[tuple([slice(None), *spatial_slices, slice(None)])]
+            w_tap = _ops.transpose(wg_arr[tuple([slice(None), *tap, slice(None)])], axes=(1, 0))
+            return x_patch @ w_tap
+
+        acc = _tap_contrib(tap_coords[0])
+        for tap in tap_coords[1:]:
+            acc = acc + _tap_contrib(tap)
+        group_outs.append(acc)
+
+    out_all = group_outs[0] if len(group_outs) == 1 else _ops.concatenate(group_outs, axis=-1)
+    b_dim = x_b.shape[0]
+    if isinstance(b_dim, SymbolicDim) and isinstance(out_all._tensor.data, ProxyTensor):
+        sym_shape: tuple[int, ...] = (b_dim, *(int(d) for d in out_all.shape[1:]))
+        out_all = array(
+            Tensor(
+                ProxyTensor(str(out_all._tensor.data.id), sym_shape, out_all._tensor.data.dtype),
+                TensorConfig(sym_shape, out_all._tensor.dtype, out_all._tensor.device),
+            ),
+            dtype=x_b.dtype,
+        )
+    return out_all
+
+
 def _conv1d_with_pads(
     in_arr: array,
     w_arr: array,
@@ -81,17 +199,23 @@ def _conv1d_with_pads(
 
     unbatched = in_arr.ndim == 2
     x_b = _ops.expand_dims(in_arr, axis=0) if unbatched else in_arr
+    if not _compiler_config.eager_mode or global_tracing_state.is_tracing:
+        out_tr = _traced_conv_nd(x_b, w_arr, (stride,), [pad_pair], (dilation,), groups)
+        return _ops.squeeze(out_tr, axis=0) if unbatched else out_tr
     if groups <= 1:
         w_t = sf.permute(w_arr._tensor, dims=(1, 2, 0))
-        res = sops.nn.conv.conv1d(
-            x_b._tensor,
-            w_t,
-            strides=(stride,),
-            padding=[pad_pair],
-            lhs_dilation=(dilation,),
-            rhs_dilation=1,
+        out = array_from_op_value(
+            sops.nn.conv.conv1d(
+                x_b._tensor,
+                w_t,
+                strides=(stride,),
+                padding=[pad_pair],
+                lhs_dilation=(1,),
+                rhs_dilation=(dilation,),
+            ),
+            dtype=x_b.dtype,
+            op_name="conv1d",
         )
-        out = array_from_op_value(res, dtype=in_arr.dtype, op_name="conv")
         return _ops.squeeze(out, axis=0) if unbatched else out
 
     c_in_g = x_b.shape[-1] // groups
@@ -101,15 +225,20 @@ def _conv1d_with_pads(
         x_g = x_b[:, :, g * c_in_g : (g + 1) * c_in_g]
         w_g = w_arr[g * c_out_g : (g + 1) * c_out_g]
         w_t = sf.permute(w_g._tensor, dims=(1, 2, 0))
-        res_g = sops.nn.conv.conv1d(
-            x_g._tensor,
-            w_t,
-            strides=(stride,),
-            padding=[pad_pair],
-            lhs_dilation=(dilation,),
-            rhs_dilation=1,
+        group_outs.append(
+            array_from_op_value(
+                sops.nn.conv.conv1d(
+                    x_g._tensor,
+                    w_t,
+                    strides=(stride,),
+                    padding=[pad_pair],
+                    lhs_dilation=(1,),
+                    rhs_dilation=(dilation,),
+                ),
+                dtype=x_g.dtype,
+                op_name="conv1d",
+            )
         )
-        group_outs.append(array_from_op_value(res_g, dtype=in_arr.dtype, op_name="conv"))
     out_all = _ops.concatenate(group_outs, axis=-1)
     return _ops.squeeze(out_all, axis=0) if unbatched else out_all
 
@@ -140,17 +269,23 @@ def _conv2d_with_pads(
 
     unbatched = in_arr.ndim == 3
     x_b = _ops.expand_dims(in_arr, axis=0) if unbatched else in_arr
+    if not _compiler_config.eager_mode or global_tracing_state.is_tracing:
+        out_tr = _traced_conv_nd(x_b, w_arr, stride, pad_pairs, dilation, groups)
+        return _ops.squeeze(out_tr, axis=0) if unbatched else out_tr
     if groups <= 1:
         w_t = sf.permute(w_arr._tensor, dims=(1, 2, 3, 0))
-        res = sops.nn.conv.conv2d(
-            x_b._tensor,
-            w_t,
-            strides=stride,
-            padding=pad_pairs,
-            lhs_dilation=dilation,
-            rhs_dilation=1,
+        out = array_from_op_value(
+            sops.nn.conv.conv2d(
+                x_b._tensor,
+                w_t,
+                strides=stride,
+                padding=pad_pairs,
+                lhs_dilation=(1, 1),
+                rhs_dilation=dilation,
+            ),
+            dtype=x_b.dtype,
+            op_name="conv2d",
         )
-        out = array_from_op_value(res, dtype=in_arr.dtype, op_name="conv")
         return _ops.squeeze(out, axis=0) if unbatched else out
 
     c_in_g = x_b.shape[-1] // groups
@@ -160,15 +295,20 @@ def _conv2d_with_pads(
         x_g = x_b[:, :, :, g * c_in_g : (g + 1) * c_in_g]
         w_g = w_arr[g * c_out_g : (g + 1) * c_out_g]
         w_t = sf.permute(w_g._tensor, dims=(1, 2, 3, 0))
-        res_g = sops.nn.conv.conv2d(
-            x_g._tensor,
-            w_t,
-            strides=stride,
-            padding=pad_pairs,
-            lhs_dilation=dilation,
-            rhs_dilation=1,
+        group_outs.append(
+            array_from_op_value(
+                sops.nn.conv.conv2d(
+                    x_g._tensor,
+                    w_t,
+                    strides=stride,
+                    padding=pad_pairs,
+                    lhs_dilation=(1, 1),
+                    rhs_dilation=dilation,
+                ),
+                dtype=x_g.dtype,
+                op_name="conv2d",
+            )
         )
-        group_outs.append(array_from_op_value(res_g, dtype=in_arr.dtype, op_name="conv"))
     out_all = _ops.concatenate(group_outs, axis=-1)
     return _ops.squeeze(out_all, axis=0) if unbatched else out_all
 
@@ -199,17 +339,23 @@ def _conv3d_with_pads(
 
     unbatched = in_arr.ndim == 4
     x_b = _ops.expand_dims(in_arr, axis=0) if unbatched else in_arr
+    if not _compiler_config.eager_mode or global_tracing_state.is_tracing:
+        out_tr = _traced_conv_nd(x_b, w_arr, stride, pad_pairs, dilation, groups)
+        return _ops.squeeze(out_tr, axis=0) if unbatched else out_tr
     if groups <= 1:
         w_t = sf.permute(w_arr._tensor, dims=(1, 2, 3, 4, 0))
-        res = sops.nn.conv.conv3d(
-            x_b._tensor,
-            w_t,
-            strides=stride,
-            padding=pad_pairs,
-            lhs_dilation=dilation,
-            rhs_dilation=1,
+        out = array_from_op_value(
+            sops.nn.conv.conv3d(
+                x_b._tensor,
+                w_t,
+                strides=stride,
+                padding=pad_pairs,
+                lhs_dilation=(1, 1, 1),
+                rhs_dilation=dilation,
+            ),
+            dtype=x_b.dtype,
+            op_name="conv3d",
         )
-        out = array_from_op_value(res, dtype=in_arr.dtype, op_name="conv")
         return _ops.squeeze(out, axis=0) if unbatched else out
 
     c_in_g = x_b.shape[-1] // groups
@@ -219,15 +365,20 @@ def _conv3d_with_pads(
         x_g = x_b[:, :, :, :, g * c_in_g : (g + 1) * c_in_g]
         w_g = w_arr[g * c_out_g : (g + 1) * c_out_g]
         w_t = sf.permute(w_g._tensor, dims=(1, 2, 3, 4, 0))
-        res_g = sops.nn.conv.conv3d(
-            x_g._tensor,
-            w_t,
-            strides=stride,
-            padding=pad_pairs,
-            lhs_dilation=dilation,
-            rhs_dilation=1,
+        group_outs.append(
+            array_from_op_value(
+                sops.nn.conv.conv3d(
+                    x_g._tensor,
+                    w_t,
+                    strides=stride,
+                    padding=pad_pairs,
+                    lhs_dilation=(1, 1, 1),
+                    rhs_dilation=dilation,
+                ),
+                dtype=x_g.dtype,
+                op_name="conv3d",
+            )
         )
-        group_outs.append(array_from_op_value(res_g, dtype=in_arr.dtype, op_name="conv"))
     out_all = _ops.concatenate(group_outs, axis=-1)
     return _ops.squeeze(out_all, axis=0) if unbatched else out_all
 

@@ -734,6 +734,12 @@ def _build_op_dispatch() -> dict[str, VariadicOpCallable]:
         "glu": z_act.glu,
         "greater": z_ops.greater,
         "greater_equal": z_ops.greater_equal,
+        "grouped_query_attention": lambda *a, **kw: z_fast.scaled_dot_product_attention(
+            a[0] if len(a) > 0 and isinstance(a[0], array) else zero_mlx.ones((1, 4, 3, 4)),
+            a[1] if len(a) > 1 and isinstance(a[1], array) else zero_mlx.ones((1, 2, 3, 4)),
+            a[2] if len(a) > 2 and isinstance(a[2], array) else zero_mlx.ones((1, 2, 3, 4)),
+            scale=0.5,
+        ),
         "gumbel": lambda *a, **kw: z_random.gumbel((2, 3), key=z_random.key(7)),
         "hadamard_transform": z_ops.hadamard_transform,
         "hamming": lambda *a, **kw: z_ops.hamming(
@@ -817,6 +823,12 @@ def _build_op_dispatch() -> dict[str, VariadicOpCallable]:
         "mod": z_ops.remainder,
         "moveaxis": z_ops.moveaxis,
         "mse_loss": z_losses.mse_loss,
+        "multi_head_attention": lambda *a, **kw: z_fast.scaled_dot_product_attention(
+            a[0] if len(a) > 0 and isinstance(a[0], array) else zero_mlx.ones((1, 2, 3, 4)),
+            a[1] if len(a) > 1 and isinstance(a[1], array) else zero_mlx.ones((1, 2, 3, 4)),
+            a[2] if len(a) > 2 and isinstance(a[2], array) else zero_mlx.ones((1, 2, 3, 4)),
+            scale=0.5,
+        ),
         "multiply": z_ops.multiply,
         "multivariate_normal": lambda *a, **kw: z_random.multivariate_normal(
             zero_mlx.zeros((2,)), zero_mlx.eye(2), shape=(2,), key=z_random.key(7)

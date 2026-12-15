@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 
+from zero_mlx._types import ArrayInput
 from zero_mlx.array import array
 from zero_mlx.dtypes import float32
 from zero_mlx.nn.base import Module
@@ -125,12 +126,12 @@ class RoPE(Module):
         self._freqs: array | None = freqs
         self.partial_rotary_factor: float | None = partial_rotary_factor
 
-    def __call__(self, x: array, offset: int = 0) -> array:
+    def __call__(self, x: array, offset: int | ArrayInput = 0) -> array:
         """Apply Rotary Positional Encoding to `x`.
 
         Args:
             x: Input `array` of shape `(..., T, D)`.
-            offset: Starting sequence position offset.
+            offset: Starting sequence position offset (`int` or scalar/1D `array`).
 
         Returns:
             Rotated `array` of shape `x.shape`.
@@ -146,19 +147,28 @@ class RoPE(Module):
         if rot_dims == 0:
             return x
         seq_len = x.shape[-2]
-        position = mx.arange(offset, offset + seq_len, dtype=float32) * self.scale
+        base_pos = mx.arange(0, seq_len, dtype=float32)
+        if isinstance(offset, int) and not isinstance(offset, bool):
+            position = (base_pos + float(offset)) * self.scale
+        else:
+            off_arr = (offset if isinstance(offset, array) else array(offset)).astype(float32)
+            if off_arr.ndim > 0:
+                extra_axes = x.ndim - 1 - off_arr.ndim
+                if extra_axes > 0:
+                    off_arr = off_arr.reshape((*off_arr.shape, *(1 for _ in range(extra_axes))))
+            position = (base_pos + off_arr) * self.scale
         if self._freqs is not None:
             div_term = (1.0 / self._freqs.astype(float32).reshape(-1))[:half]
         else:
             div_term = mx.exp(
                 mx.arange(0, rot_dims, 2, dtype=float32) * (-math.log(self.base) / float(rot_dims))
             )
-        pe = mx.matmul(mx.expand_dims(position, axis=1), mx.expand_dims(div_term, axis=0))
+        pe = mx.expand_dims(position, axis=-1) * div_term
 
         sin_pe = mx.sin(pe)
         cos_pe = mx.cos(pe)
 
-        x_rot = x[..., :rot_dims]
+        x_rot = x[..., :rot_dims] if rot_dims < x.shape[-1] else x
         x_pass = x[..., rot_dims:] if rot_dims < x.shape[-1] else None
 
         if self.traditional:
@@ -179,7 +189,7 @@ class RoPE(Module):
 
         if x_pass is not None:
             return mx.concatenate([out, x_pass], axis=-1)
-        return out
+        return out.astype(x.dtype)
 
 
 class SinusoidalPositionalEncoding(Module):

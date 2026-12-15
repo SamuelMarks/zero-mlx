@@ -719,8 +719,8 @@ def test_compiler_completeness_and_matrix_and_badges(tmp_path: pathlib.Path) -> 
         pathlib.Path("README.md").write_text(orig_readme, encoding="utf-8")
 
     runtime_wheels: tuple[str, ...] = (
-        "https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.9/ml_switcheroo_ir-0.0.9-py3-none-any.whl",
-        "https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.4/ml_switcheroo_compiler-0.0.4-py3-none-any.whl",
+        "https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.10/ml_switcheroo_ir-0.0.10-py3-none-any.whl",
+        "https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.5/ml_switcheroo_compiler-0.0.5-py3-none-any.whl",
     )
     snapshots_wheel: str = "https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl"
     req_runtime_text = _resolve_requirements_chain(pathlib.Path("requirements.txt"))
@@ -787,3 +787,100 @@ def test_compiler_completeness_and_matrix_and_badges(tmp_path: pathlib.Path) -> 
         )
     with pytest.raises(AssertionError):
         _assert_no_build_isolation_uses_no_deps("pip install -r requirements-dev.txt")
+
+
+def test_check_function_coverage_script(tmp_path: pathlib.Path) -> None:
+    """Test `scripts/check_function_coverage.py` AST function coverage verification and CLI.
+
+    Args:
+        tmp_path: Temporary pytest directory fixture.
+
+    """
+    import scripts.check_function_coverage as cfc
+
+    missing_res = cfc.check_function_coverage(
+        cov_json_path=tmp_path / "does_not_exist.json",
+        target_dirs=(),
+    )
+    assert len(missing_res) == 1 and "does not exist" in missing_res[0]
+
+    src_dir = tmp_path / "pkg"
+    src_dir.mkdir()
+    sample_py = src_dir / "sample.py"
+    _write_lines(
+        sample_py,
+        [
+            '"""Sample module."""',
+            "from typing import Protocol, overload",
+            "",
+            "@staticmethod",
+            "@overload",
+            "def ov_fn(x: int) -> int:",
+            "    ...",
+            "",
+            "def ov_fn(x: int) -> int:",
+            '    """Overloaded impl."""',
+            "    def _nested() -> int:",
+            "        return 1",
+            "    return x + _nested()",
+            "",
+            "class Proto(Protocol):",
+            "    def stub_doc_only(self) -> int:",
+            '        """Doc-only protocol stub."""',
+            "    def stub_ellipsis(self) -> int:",
+            '        """Doc + ellipsis protocol stub."""',
+            "        ...",
+            "",
+            "def unexecuted_fn() -> int:",
+            "    return 42",
+        ],
+    )
+    untracked_py = src_dir / "untracked.py"
+    _write_lines(untracked_py, ["def f() -> int:", "    return 1"])
+
+    cov_path = tmp_path / "coverage.json"
+    import json
+
+    cov_payload = {
+        "files": {
+            sample_py.as_posix(): {
+                "executed_lines": [11, 12],
+                "excluded_lines": [],
+            }
+        }
+    }
+    cov_path.write_text(json.dumps(cov_payload), encoding="utf-8")
+
+    violations = cfc.check_function_coverage(
+        cov_json_path=cov_path,
+        target_dirs=(str(src_dir),),
+    )
+    assert any("untracked.py:1: File missing from coverage report" in v for v in violations)
+    assert any("Function 'unexecuted_fn' was never executed" in v for v in violations)
+    assert cfc.main([str(cov_path), str(src_dir)]) == 1
+
+    cov_payload_full = {
+        "files": {
+            sample_py.as_posix(): {
+                "executed_lines": [11, 12, 23],
+                "excluded_lines": [],
+            }
+        }
+    }
+    cov_path.write_text(json.dumps(cov_payload_full), encoding="utf-8")
+    assert cfc.main([str(cov_path), str(sample_py)]) == 0
+    assert cfc._parse_coverage_files("[]") == {}
+    assert cfc._parse_coverage_files('{"files": []}') == {}
+    parsed_edge = cfc._parse_coverage_files(
+        '{"files": {"skip": 1, "edge.py": {"executed_lines": 5}}}'
+    )
+    assert "edge.py" in parsed_edge and parsed_edge["edge.py"].executed_lines == ()
+
+    import sys
+
+    orig_argv = list(sys.argv)
+    try:
+        sys.argv = ["check_function_coverage.py", str(tmp_path / "none.json")]
+        assert cfc.main(None) == 1
+    finally:
+        sys.argv = orig_argv

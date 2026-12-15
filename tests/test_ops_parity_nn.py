@@ -546,3 +546,27 @@ def test_Squareplus_parity() -> None:
         "Squareplus",
         lambda: [np.random.randn(2, 3).astype(np.float32)],
     )
+
+
+def test_GroupedQueryAttention_parity() -> None:
+    """Test parity for GroupedQueryAttention."""
+    check_parity(
+        "GroupedQueryAttention",
+        lambda: [
+            np.random.randn(1, 4, 3, 4).astype(np.float32),
+            np.random.randn(1, 2, 3, 4).astype(np.float32),
+            np.random.randn(1, 2, 3, 4).astype(np.float32),
+        ],
+    )
+
+
+def test_MultiHeadAttention_parity() -> None:
+    """Test parity for MultiHeadAttention."""
+    check_parity(
+        "MultiHeadAttention",
+        lambda: [
+            np.random.randn(1, 2, 3, 4).astype(np.float32),
+            np.random.randn(1, 2, 3, 4).astype(np.float32),
+            np.random.randn(1, 2, 3, 4).astype(np.float32),
+        ],
+    )

@@ -2,9 +2,36 @@
 
 from __future__ import annotations
 
+import contextlib
+from contextvars import ContextVar
+from typing import Iterator
+
+from ml_switcheroo_compiler.core.config import config as _compiler_config
+from ml_switcheroo_compiler.core.shape import is_traced_data
+
 from zero_mlx.array import array
 from zero_mlx.nn.base import Module
 import zero_mlx.ops as mx
+
+_ALLOW_TRACED_BUFFER_MUTATION: ContextVar[bool] = ContextVar(
+    "_ALLOW_TRACED_BUFFER_MUTATION",
+    default=False,
+)
+
+
+@contextlib.contextmanager
+def _allow_traced_buffer_mutation() -> Iterator[None]:
+    """Allow ephemeral functionalized `Module` clones to record traced running-stat buffer updates.
+
+    Yields:
+        Scoped execution context where `BatchNorm` writes traced running buffers onto the clone.
+
+    """
+    tok = _ALLOW_TRACED_BUFFER_MUTATION.set(True)
+    try:
+        yield
+    finally:
+        _ALLOW_TRACED_BUFFER_MUTATION.reset(tok)
 
 
 class BatchNorm(Module):
@@ -39,6 +66,7 @@ class BatchNorm(Module):
         self.bias: array | None = mx.zeros((num_features,)) if affine else None
         self.running_mean: array | None = mx.zeros((num_features,)) if track_running_stats else None
         self.running_var: array | None = mx.ones((num_features,)) if track_running_stats else None
+        self.freeze(keys=["running_mean", "running_var"], recurse=False)
 
     def __call__(self, x: array) -> array:
         """Apply Batch Normalization to `x`.
@@ -61,10 +89,16 @@ class BatchNorm(Module):
             if self.training:
                 mean_1d = mx.mean(x, axis=axis, keepdims=False)
                 var_1d = mx.var(x, axis=axis, keepdims=False, ddof=0)
-                self.running_mean = (
-                    1.0 - self.momentum
-                ) * self.running_mean + self.momentum * mean_1d
-                self.running_var = (1.0 - self.momentum) * self.running_var + self.momentum * var_1d
+                new_rm = (1.0 - self.momentum) * self.running_mean + self.momentum * mean_1d
+                new_rv = (1.0 - self.momentum) * self.running_var + self.momentum * var_1d
+                is_symbolic = (
+                    not _compiler_config.eager_mode
+                    or is_traced_data(x._tensor.data)
+                    or is_traced_data(self.running_mean._tensor.data)
+                )
+                if not is_symbolic or _ALLOW_TRACED_BUFFER_MUTATION.get():
+                    self.running_mean = new_rm
+                    self.running_var = new_rv
                 mean = batch_mean
                 var = batch_var
             else:

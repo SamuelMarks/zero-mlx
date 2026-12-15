@@ -144,37 +144,18 @@ def rope(
     """
     _ = stream
     a_arr = _as_array(a)
+    if a_arr.ndim < 2:
+        return a_arr
     base_val: float = 10000.0 if base is None else base
-    off_val: int = int(_as_array(offset).item().real) if not isinstance(offset, int) else offset
-    if freqs is not None and a_arr.ndim >= 2:
-        half_dims = dims // 2
-        seq_len = a_arr.shape[-2]
-        positions = (mx.arange(off_val, off_val + seq_len, dtype=float32) * scale).reshape(
-            (seq_len, 1)
-        )
-        inv_freqs = (1.0 / _as_array(freqs).astype(float32).reshape(-1))[:half_dims].reshape(
-            (1, half_dims)
-        )
-        angles = positions * inv_freqs
-        cos_a = mx.cos(angles)
-        sin_a = mx.sin(angles)
-        x_rot = a_arr[..., :dims]
-        x_pass = a_arr[..., dims:]
-        if traditional:
-            x1 = x_rot[..., 0::2]
-            x2 = x_rot[..., 1::2]
-            r1 = x1 * cos_a - x2 * sin_a
-            r2 = x1 * sin_a + x2 * cos_a
-            rotated = mx.reshape(mx.stack([r1, r2], axis=-1), x_rot.shape)
-        else:
-            x1 = x_rot[..., :half_dims]
-            x2 = x_rot[..., half_dims:dims]
-            rotated = mx.concatenate([x1 * cos_a - x2 * sin_a, x1 * sin_a + x2 * cos_a], axis=-1)
-        return (
-            mx.concatenate([rotated, x_pass], axis=-1) if x_pass.shape[-1] > 0 else rotated
-        ).astype(a_arr.dtype)
-    rope_layer = RoPE(dims, traditional=traditional, base=base_val, scale=scale)
-    return rope_layer(a_arr, offset=off_val)
+    freqs_arr: array | None = _as_array(freqs) if freqs is not None else None
+    rope_layer = RoPE(
+        dims,
+        traditional=traditional,
+        base=base_val,
+        scale=scale,
+        freqs=freqs_arr,
+    )
+    return rope_layer(a_arr, offset=offset).astype(a_arr.dtype)
 
 
 def scaled_dot_product_attention(
@@ -208,6 +189,22 @@ def scaled_dot_product_attention(
     v_arr = _as_array(v)
     if len(q_arr.shape) == 0:
         return array(0.0, dtype=q_arr.dtype)
+    if (
+        q_arr.ndim == 4
+        and k_arr.ndim == 4
+        and k_arr.shape[1] > 0
+        and q_arr.shape[1] != k_arr.shape[1]
+        and q_arr.shape[1] % k_arr.shape[1] == 0
+    ):
+        repeats = q_arr.shape[1] // k_arr.shape[1]
+        k_exp = mx.expand_dims(k_arr, axis=2)
+        k_arr = mx.concatenate([k_exp] * repeats, axis=2).reshape(
+            (k_arr.shape[0], q_arr.shape[1], k_arr.shape[2], k_arr.shape[3])
+        )
+        v_exp = mx.expand_dims(v_arr, axis=2)
+        v_arr = mx.concatenate([v_exp] * repeats, axis=2).reshape(
+            (v_arr.shape[0], q_arr.shape[1], v_arr.shape[2], v_arr.shape[3])
+        )
     k_t = mx.swapaxes(k_arr, -1, -2) if k_arr.ndim >= 2 else k_arr
     scores = (q_arr @ k_t) * scale
     if mask == "causal":

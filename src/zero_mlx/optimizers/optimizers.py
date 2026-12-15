@@ -28,7 +28,7 @@ from ml_switcheroo_compiler.ops.optimizers.updates import (
 from zero_mlx._types import PyTree
 from zero_mlx.array import array
 from zero_mlx.nn.base import Module
-from zero_mlx.ops import sqrt, square, sum as mx_sum
+from zero_mlx.ops import minimum, sqrt, square, sum as mx_sum
 from zero_mlx.optimizers.schedulers import ScheduleFn
 from zero_mlx.utils import tree_flatten, tree_map
 
@@ -816,11 +816,10 @@ def clip_grad_norm(grads: PyTree, max_norm: float) -> tuple[PyTree, array]:
         if isinstance(g, array):
             sq_sum = sq_sum + mx_sum(square(g))
     total_norm: array = sqrt(sq_sum)
-    norm_val: float = float(total_norm.item().real)
-    scale: float = max_norm / (norm_val + 1e-6) if norm_val > max_norm else 1.0
+    scale_arr: array = minimum(max_norm / (total_norm + 1e-6), array(1.0))
 
     def _scale_leaf(g: PyTree) -> PyTree:
-        """Scale a gradient leaf by `scale`.
+        """Scale a gradient leaf by `scale_arr`.
 
         Args:
             g: Gradient leaf.
@@ -829,8 +828,8 @@ def clip_grad_norm(grads: PyTree, max_norm: float) -> tuple[PyTree, array]:
             Scaled gradient leaf.
 
         """
-        if isinstance(g, array) and scale < 1.0:
-            return g * scale
+        if isinstance(g, array):
+            return g * scale_arr
         return g
 
     return tree_map(_scale_leaf, grads), total_norm

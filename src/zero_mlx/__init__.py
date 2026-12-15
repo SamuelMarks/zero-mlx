@@ -5,10 +5,13 @@ from __future__ import annotations
 __version__: str = "0.32.5"
 
 import math
+import os as _os
 
 from ml_switcheroo_compiler.core.config import config
+from ml_switcheroo_compiler.tracing import global_tracing_state as _global_tracing_state
 
-config.eager_mode = True
+if _os.environ.get("SWITCHEROO_EAGER_MODE") != "0" and not _global_tracing_state.is_tracing:
+    config.eager_mode = True
 
 import zero_mlx.cuda as cuda
 import zero_mlx.distributed as distributed

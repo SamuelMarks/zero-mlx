@@ -2,83 +2,131 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from ml_switcheroo_compiler.core.config import config as _compiler_config
+from ml_switcheroo_compiler.core.tensor import Tensor
+import ml_switcheroo_compiler.ops.shape.api as sf
+from ml_switcheroo_compiler.ops.shape.dynamic_slicing import dynamic_update_slice
+from ml_switcheroo_compiler.ops.shape.scatter import (
+    tensor_scatter_add,
+    tensor_scatter_max,
+    tensor_scatter_min,
+    tensor_scatter_update,
+)
+from ml_switcheroo_compiler.tracing import global_tracing_state
 
-from zero_mlx._types import ArrayInput, IndexLike, NestedSequence, Scalar
+from zero_mlx._narrow import SymbolicDim, array_from_op_value, require_tensor
+from zero_mlx._types import ArrayInput, IndexElement, IndexLike
 from zero_mlx.array import array
+from zero_mlx.dtypes import DType, int32
+import zero_mlx.ops as mx_ops
 
 
-def _apply_scalar_op(lhs: Scalar, rhs: Scalar, op_name: str) -> Scalar:
-    """Apply a binary update operation to two scalar values.
+def _combine_slice_op(current: array, update: array, op_name: str, target_dt: DType) -> array:
+    """Combine `current` and `update` according to `op_name`, preserving `target_dt`.
 
     Args:
-        lhs: Current element value.
-        rhs: Update element value.
-        op_name: Name of the operation (`add`, `subtract`, `multiply`, `divide`, `power`, `maximum`, `minimum`, `set`).
+        current: Existing array slice or gathered elements.
+        update: Update array coerced to `target_dt`.
+        op_name: Update operation name.
+        target_dt: Target `DType` of the destination array.
 
     Returns:
-        Updated scalar value.
+        Combined `array` broadcast to `current.shape` with dtype `target_dt`.
 
     """
     if op_name == "set":
-        return rhs
+        return mx_ops.broadcast_to(update, current.shape).astype(target_dt)
     if op_name == "add":
-        if isinstance(lhs, complex) or isinstance(rhs, complex):
-            return complex(lhs) + complex(rhs)
-        if isinstance(lhs, float) or isinstance(rhs, float):
-            return float(lhs.real) + float(rhs.real)
-        return int(lhs.real) + int(rhs.real)
+        return (current + update).astype(target_dt)
     if op_name == "subtract":
-        if isinstance(lhs, complex) or isinstance(rhs, complex):
-            return complex(lhs) - complex(rhs)
-        if isinstance(lhs, float) or isinstance(rhs, float):
-            return float(lhs.real) - float(rhs.real)
-        return int(lhs.real) - int(rhs.real)
+        return (current - update).astype(target_dt)
     if op_name == "multiply":
-        if isinstance(lhs, complex) or isinstance(rhs, complex):
-            return complex(lhs) * complex(rhs)
-        if isinstance(lhs, float) or isinstance(rhs, float):
-            return float(lhs.real) * float(rhs.real)
-        return int(lhs.real) * int(rhs.real)
+        return (current * update).astype(target_dt)
     if op_name == "divide":
-        if isinstance(lhs, complex) or isinstance(rhs, complex):
-            return complex(lhs) / complex(rhs)
-        return float(lhs.real) / float(rhs.real)
+        return (current / update).astype(target_dt)
     if op_name == "power":
-        if isinstance(lhs, complex) or isinstance(rhs, complex):
-            return complex(complex(lhs) ** complex(rhs))
-        if isinstance(lhs, float) or isinstance(rhs, float):
-            return float(float(lhs.real) ** float(rhs.real))
-        return int(int(lhs.real) ** int(rhs.real))
+        return (current**update).astype(target_dt)
     if op_name == "maximum":
-        return lhs if float(lhs.real) >= float(rhs.real) else rhs
-    return lhs if float(lhs.real) <= float(rhs.real) else rhs
+        return mx_ops.maximum(current, update).astype(target_dt)
+    return mx_ops.minimum(current, update).astype(target_dt)
 
 
-def _update_1d_list(
-    data: list[Scalar],
-    indices: Sequence[int],
-    updates: Sequence[Scalar],
-    op_name: str,
-) -> list[Scalar]:
-    """Apply indexed scatter updates to a 1D list of scalars.
+def _try_contiguous_window(
+    arr_shape: tuple[int, ...],
+    idx: IndexLike | list[int],
+) -> tuple[list[int], list[int]] | None:
+    """Resolve `idx` into `(starts, window_shape)` when `idx` is a unit-step slice/int window.
 
     Args:
-        data: Mutable 1D list of scalar elements.
-        indices: Sequence of integer target indices.
-        updates: Sequence of update values matching `indices`.
-        op_name: Operation name to apply at each index.
+        arr_shape: Shape of the destination `array`.
+        idx: Candidate index specification.
 
     Returns:
-        Updated 1D list of scalars.
+        Tuple `(starts, window_shape)` if `idx` addresses a contiguous unit-step window with
+        concrete dimensions, else `None`.
 
     """
-    n: int = len(data)
-    result: list[Scalar] = list(data)
-    for idx, u_val in zip(indices, updates, strict=False):
-        norm_idx: int = idx if idx >= 0 else n + idx
-        result[norm_idx] = _apply_scalar_op(result[norm_idx], u_val, op_name)
-    return result
+    if not arr_shape or any(isinstance(d, SymbolicDim) for d in arr_shape):
+        return None
+    items: tuple[IndexElement, ...]
+    if isinstance(idx, list):
+        return None
+    if isinstance(idx, tuple):
+        if len(idx) > len(arr_shape):
+            return None
+        items = idx
+    else:
+        items = (idx,)
+
+    starts: list[int] = []
+    window_shape: list[int] = []
+    for axis, dim in enumerate(arr_shape):
+        elem: IndexElement = items[axis] if axis < len(items) else slice(None)
+        if isinstance(elem, int) and not isinstance(elem, bool):
+            norm = elem if elem >= 0 else dim + elem
+            starts.append(norm)
+            window_shape.append(1)
+        elif isinstance(elem, slice) and elem.step in (None, 1):
+            st, sp, _ = elem.indices(dim)
+            sz = sp - st if sp > st else 0
+            if sz <= 0:
+                return None
+            starts.append(st)
+            window_shape.append(sz)
+        else:
+            return None
+    return starts, window_shape
+
+
+def _scatter_1d(flat_arr: array, flat_idx: array, upd_flat: array, op_name: str) -> array:
+    """Apply a 1-D functional scatter update on `flat_arr` at `flat_idx` via compiler scatter ops.
+
+    Args:
+        flat_arr: 1-D destination `array` of shape `(N,)`.
+        flat_idx: 1-D normalized `int32` index `array` of shape `(K,)`.
+        upd_flat: 1-D update `array` of shape `(K,)` with dtype `flat_arr.dtype`.
+        op_name: Update operation identifier.
+
+    Returns:
+        Updated 1-D `array` of shape `(N,)`.
+
+    """
+    idx_2d = require_tensor(sf.expand_dims(flat_idx._tensor, axis=-1), op_name="at_expand_idx")
+    if op_name == "set":
+        res = tensor_scatter_update(flat_arr._tensor, idx_2d, upd_flat._tensor)
+    elif op_name == "add":
+        res = tensor_scatter_add(flat_arr._tensor, idx_2d, upd_flat._tensor)
+    elif op_name == "subtract":
+        res = tensor_scatter_add(flat_arr._tensor, idx_2d, (-upd_flat)._tensor)
+    elif op_name == "maximum":
+        res = tensor_scatter_max(flat_arr._tensor, idx_2d, upd_flat._tensor)
+    elif op_name == "minimum":
+        res = tensor_scatter_min(flat_arr._tensor, idx_2d, upd_flat._tensor)
+    else:
+        gathered = mx_ops.take(flat_arr, flat_idx, axis=0)
+        combined = _combine_slice_op(gathered, upd_flat, op_name, flat_arr.dtype)
+        res = tensor_scatter_update(flat_arr._tensor, idx_2d, combined._tensor)
+    return array_from_op_value(res, dtype=flat_arr.dtype, op_name="at_scatter")
 
 
 class Adder:
@@ -107,69 +155,43 @@ class Adder:
 
         """
         upd_arr: array = (
-            update if isinstance(update, array) else array(update, dtype=self.arr.dtype)
+            update.astype(self.arr.dtype)
+            if isinstance(update, array)
+            else array(update, dtype=self.arr.dtype)
         )
-        if self.arr.ndim == 1 and isinstance(self.idx, (int, list, slice, array)):
-            raw_list = self.arr.tolist()
-            flat_data: list[Scalar] = (
-                [x if not isinstance(x, Sequence) else 0 for x in raw_list]
-                if isinstance(raw_list, list)
-                else [raw_list]
+        window_info = _try_contiguous_window(self.arr.shape, self.idx)
+        if window_info is not None:
+            starts, window_shape = window_info
+            current_slice = self.arr[self.idx]
+            new_slice = _combine_slice_op(current_slice, upd_arr, op_name, self.arr.dtype)
+            reshaped_new = new_slice.reshape(tuple(window_shape))
+            start_tensors: list[Tensor] = (
+                [array(starts, dtype=int32)._tensor]
+                if (not _compiler_config.eager_mode or global_tracing_state.is_tracing)
+                else [array(st, dtype=int32)._tensor for st in starts]
             )
-            indices: list[int] = []
-            if isinstance(self.idx, int):
-                indices = [self.idx]
-            elif isinstance(self.idx, slice):
-                indices = list(range(*self.idx.indices(len(flat_data))))
-            elif isinstance(self.idx, list):
-                indices = [int(i) for i in self.idx]
-            else:
-                idx_vals = self.idx.tolist()
-                if isinstance(idx_vals, list):
-                    indices = [int(i.real) if not isinstance(i, Sequence) else 0 for i in idx_vals]
-                else:
-                    indices = [int(idx_vals.real)]
+            return array_from_op_value(
+                dynamic_update_slice(self.arr._tensor, reshaped_new._tensor, start_tensors),
+                dtype=self.arr.dtype,
+                op_name="at_slice_update",
+            )
 
-            if upd_arr.ndim == 0:
-                upd_vals: list[Scalar] = [upd_arr.item()] * len(indices)
-            else:
-                u_list = upd_arr.tolist()
-                upd_vals = (
-                    [u if not isinstance(u, Sequence) else 0 for u in u_list]
-                    if isinstance(u_list, list)
-                    else [u_list]
-                )
-                if len(upd_vals) == 1 and len(indices) > 1:
-                    upd_vals = upd_vals * len(indices)
+        if self.arr.ndim == 1 and isinstance(self.idx, (list, array)):
+            raw_idx = (
+                self.idx.astype(int32)
+                if isinstance(self.idx, array)
+                else array(self.idx, dtype=int32)
+            )
+            flat_idx = mx_ops.where(raw_idx < 0, raw_idx + self.arr.shape[0], raw_idx).reshape(-1)
+            upd_flat = mx_ops.broadcast_to(upd_arr, (flat_idx.shape[0],))
+            return _scatter_1d(self.arr, flat_idx, upd_flat, op_name)
 
-            updated = _update_1d_list(flat_data, indices, upd_vals, op_name)
-            return array(updated, dtype=self.arr.dtype)
-
-        cloned: array = self.arr.copy()
-        current_slice: array = cloned[self.idx]
-        if op_name == "set":
-            new_slice = upd_arr
-        elif op_name == "add":
-            new_slice = current_slice + upd_arr
-        elif op_name == "subtract":
-            new_slice = current_slice - upd_arr
-        elif op_name == "multiply":
-            new_slice = current_slice * upd_arr
-        elif op_name == "divide":
-            new_slice = current_slice / upd_arr
-        elif op_name == "power":
-            new_slice = current_slice**upd_arr
-        elif op_name == "maximum":
-            import zero_mlx.ops as _ops
-
-            new_slice = _ops.maximum(current_slice, upd_arr)
-        else:
-            import zero_mlx.ops as _ops
-
-            new_slice = _ops.minimum(current_slice, upd_arr)
-
-        cloned[self.idx] = new_slice
-        return cloned
+        idx_grid = mx_ops.arange(0, self.arr.size, dtype=int32).reshape(self.arr.shape)
+        selected_idx = idx_grid[self.idx]
+        flat_idx = selected_idx.reshape(-1)
+        upd_flat = mx_ops.broadcast_to(upd_arr, selected_idx.shape).reshape(-1)
+        scattered_flat = _scatter_1d(self.arr.reshape(-1), flat_idx, upd_flat, op_name)
+        return scattered_flat.reshape(self.arr.shape)
 
     def add(self, update: ArrayInput) -> array:
         """Return a new array with `update` added at the specified indices.

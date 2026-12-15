@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+import dis
+import functools
+import types
 from typing import TYPE_CHECKING, Callable, Iterator, Protocol, Sequence, Union, runtime_checkable
+
+from ml_switcheroo_compiler.core.shape import OpValue
 
 from zero_mlx._narrow import array_from_pytree_leaf
 from zero_mlx._types import ArrayInput, DTypeLike, PyTree
@@ -45,8 +51,93 @@ ModuleAttrValue = Union[
     bool,
     str,
     Callable[[array], array],
+    OpValue,
     None,
 ]
+
+_ACTIVE_MLX_MODULE_STACK: ContextVar[tuple[Module, ...]] = ContextVar(
+    "_ACTIVE_MLX_MODULE_STACK",
+    default=(),
+)
+
+
+def _collect_code_store_attrs(code: types.CodeType) -> set[str]:
+    """Extract all public attribute names assigned via `STORE_ATTR` in `code` and nested code objects.
+
+    Args:
+        code: Compiled Python bytecode object to inspect.
+
+    Returns:
+        Set of non-private attribute names targeted by `STORE_ATTR`.
+
+    """
+    attrs: set[str] = set()
+    for instr in dis.get_instructions(code):
+        if (
+            instr.opname == "STORE_ATTR"
+            and isinstance(instr.argval, str)
+            and not instr.argval.startswith("_")
+        ):
+            attrs.add(instr.argval)
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            attrs.update(_collect_code_store_attrs(const))
+    return attrs
+
+
+class _ModuleInitCallableProtocol(Protocol):
+    """Protocol for `Module.__init__` functions wrapped with `_ACTIVE_MLX_MODULE_STACK` tracking."""
+
+    def __call__(self, instance: Module, *args: OpValue, **kwargs: OpValue) -> None:
+        """Invoke the underlying `__init__` implementation on `instance`.
+
+        Args:
+            instance: Target `Module` instance being initialized.
+            *args: Positional arguments forwarded to `__init__`.
+            **kwargs: Keyword arguments forwarded to `__init__`.
+
+        """
+
+
+def _wrap_module_init(
+    orig_init: types.FunctionType,
+) -> _ModuleInitCallableProtocol:
+    """Wrap a `Module.__init__` function with `_ACTIVE_MLX_MODULE_STACK` push/pop lifecycle tracking.
+
+    Args:
+        orig_init: Original `__init__` function defined in a `Module` class body.
+
+    Returns:
+        Wrapped initializer maintaining `_ACTIVE_MLX_MODULE_STACK` and child registration.
+
+    """
+
+    @functools.wraps(orig_init)
+    def _tracked_init(instance: Module, *args: OpValue, **kwargs: OpValue) -> None:
+        """Execute `orig_init` inside a scoped `_ACTIVE_MLX_MODULE_STACK` frame.
+
+        Args:
+            instance: `Module` instance undergoing initialization.
+            *args: Positional initialization arguments.
+            **kwargs: Keyword initialization arguments.
+
+        """
+        _ = instance._state_dict()
+        stack = _ACTIVE_MLX_MODULE_STACK.get()
+        if stack and stack[-1] is instance:
+            orig_init(instance, *args, **kwargs)
+            return
+        parent = stack[-1] if stack else None
+        token = _ACTIVE_MLX_MODULE_STACK.set((*stack, instance))
+        try:
+            orig_init(instance, *args, **kwargs)
+        finally:
+            _ACTIVE_MLX_MODULE_STACK.reset(token)
+            instance._finalize_constructed_children()
+        if parent is not None:
+            parent._record_constructed_child(instance)
+
+    return _tracked_init
 
 
 class ModuleAttr:
@@ -101,6 +192,107 @@ class ModuleAttr:
 _ModuleAttrDescriptor = ModuleAttr
 
 
+class _ModuleMeta(type):
+    """Reflection-free metaclass installing `ModuleAttr` descriptors and `_ACTIVE_MLX_MODULE_STACK` lifecycle hooks."""
+
+    def __new__(
+        cls,
+        name: str,
+        bases: tuple[type, ...],
+        namespace: dict[str, OpValue | ModuleAttr | _ModuleInitCallableProtocol],
+    ) -> _ModuleMeta:
+        """Construct a `Module` class with descriptors for all public stored attributes.
+
+        Args:
+            name: Name of the `Module` class being defined.
+            bases: Tuple of base classes.
+            namespace: Mutable class body namespace mapping.
+
+        Returns:
+            Constructed `_ModuleMeta` class with `ModuleAttr` descriptors and lifecycle-wrapped `__init__`.
+
+        """
+        discovered_attrs: set[str] = set()
+        for member in list(namespace.values()):
+            if isinstance(member, types.FunctionType):
+                discovered_attrs.update(_collect_code_store_attrs(member.__code__))
+            elif isinstance(member, (classmethod, staticmethod)) and isinstance(
+                member.__func__, types.FunctionType
+            ):
+                discovered_attrs.update(_collect_code_store_attrs(member.__func__.__code__))
+
+        base_members: set[str] = set()
+        for base in bases:
+            base_members.update(dir(base))
+
+        for attr_name in sorted(discovered_attrs):
+            if attr_name not in namespace and attr_name not in base_members:
+                namespace[attr_name] = ModuleAttr(attr_name)
+
+        raw_init = namespace.get("__init__")
+        if isinstance(raw_init, types.FunctionType):
+            namespace["__init__"] = _wrap_module_init(raw_init)
+
+        return super().__new__(cls, name, bases, namespace)
+
+
+def _container_has_module_or_array(container: ModuleAttrValue) -> bool:
+    """Return True if a nested `list`, `tuple`, or `dict` holds any `Module` or `array` leaf.
+
+    Args:
+        container: Candidate attribute value or nested container.
+
+    Returns:
+        True if at least one `Module` or `array` exists inside `container`.
+
+    """
+    if isinstance(container, (Module, array)):
+        return True
+    if isinstance(container, (list, tuple)):
+        return any(_container_has_module_or_array(item) for item in container)
+    if isinstance(container, dict):
+        return any(_container_has_module_or_array(val) for val in container.values())
+    return False
+
+
+def _is_param_container(value: ModuleAttrValue) -> bool:
+    """Return True if `value` is a `list`, `tuple`, or `dict` representing a module/parameter container.
+
+    Excludes hyperparameter tuples/lists of plain scalars such as `Conv2d.kernel_size = (3, 3)`.
+
+    Args:
+        value: Candidate attribute value stored on a `Module`.
+
+    Returns:
+        True if `value` contains `Module`/`array` leaves or is an empty `list`/`dict` child container.
+
+    """
+    if not isinstance(value, (list, tuple, dict)):
+        return False
+    if _container_has_module_or_array(value):
+        return True
+    return isinstance(value, (list, dict)) and len(value) == 0
+
+
+def _collect_nested_modules(prefix: str, value: ModuleAttrValue, out: dict[str, Module]) -> None:
+    """Recursively populate `out` with `(dotted_key, Module)` entries from `value`.
+
+    Args:
+        prefix: Dotted attribute prefix for `value`.
+        value: Direct `Module` or nested `list`, `tuple`, or `dict` container.
+        out: Destination dictionary mapping dotted paths to `Module` instances.
+
+    """
+    if isinstance(value, Module):
+        out[prefix] = value
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _collect_nested_modules(f"{prefix}.{idx}", item, out)
+    elif isinstance(value, dict):
+        for sub_k, sub_item in value.items():
+            _collect_nested_modules(f"{prefix}.{sub_k}", sub_item, out)
+
+
 def _filter_and_map_container(
     parent: Module,
     container: (
@@ -133,6 +325,12 @@ def _filter_and_map_container(
         for item in container:
             if isinstance(item, Module):
                 out_seq.append(item.filter_and_map(filter_fn, map_fn=map_fn, is_leaf_fn=is_leaf_fn))
+            elif isinstance(item, (list, tuple, dict)) and _is_param_container(item):
+                out_seq.append(
+                    _filter_and_map_container(
+                        parent, item, filter_fn, map_fn=map_fn, is_leaf_fn=is_leaf_fn
+                    )
+                )
             else:
                 out_seq.append(map_fn(item) if map_fn is not None else item)
         return tuple(out_seq) if isinstance(container, tuple) else out_seq
@@ -141,6 +339,10 @@ def _filter_and_map_container(
     for sub_k, sub_v in container.items():
         if isinstance(sub_v, Module):
             out_dict[sub_k] = sub_v.filter_and_map(filter_fn, map_fn=map_fn, is_leaf_fn=is_leaf_fn)
+        elif isinstance(sub_v, (list, tuple, dict)) and _is_param_container(sub_v):
+            out_dict[sub_k] = _filter_and_map_container(
+                parent, sub_v, filter_fn, map_fn=map_fn, is_leaf_fn=is_leaf_fn
+            )
         else:
             out_dict[sub_k] = map_fn(sub_v) if map_fn is not None else sub_v
     return out_dict
@@ -160,7 +362,7 @@ def _extract_container_params(
     """Recursively extract parameter PyTrees from a `list`, `tuple`, or `dict` container.
 
     Args:
-        container: Sequence or mapping of `Module` or `array` elements.
+        container: Sequence or mapping of `Module`, `array`, or nested containers.
         trainable_only: If True, call `trainable_parameters()` on nested modules.
 
     Returns:
@@ -168,21 +370,25 @@ def _extract_container_params(
 
     """
     if isinstance(container, (list, tuple)):
-        return [
-            (item.trainable_parameters() if trainable_only else item.parameters())
-            if isinstance(item, Module)
-            else item
-            for item in container
-            if isinstance(item, (Module, array))
-        ]
+        seq_out: list[PyTree] = []
+        for item in container:
+            if isinstance(item, Module):
+                seq_out.append(item.trainable_parameters() if trainable_only else item.parameters())
+            elif isinstance(item, array):
+                seq_out.append(item)
+            elif isinstance(item, (list, tuple, dict)) and _is_param_container(item):
+                seq_out.append(_extract_container_params(item, trainable_only=trainable_only))
+        return seq_out
 
-    return {
-        k: (v.trainable_parameters() if trainable_only else v.parameters())
-        if isinstance(v, Module)
-        else v
-        for k, v in container.items()
-        if isinstance(v, (Module, array))
-    }
+    dict_out: dict[str, PyTree] = {}
+    for k, v in container.items():
+        if isinstance(v, Module):
+            dict_out[k] = v.trainable_parameters() if trainable_only else v.parameters()
+        elif isinstance(v, array):
+            dict_out[k] = v
+        elif isinstance(v, (list, tuple, dict)) and _is_param_container(v):
+            dict_out[k] = _extract_container_params(v, trainable_only=trainable_only)
+    return dict_out
 
 
 def _has_any_array_leaf(tree: PyTree) -> bool:
@@ -202,11 +408,52 @@ def _has_any_array_leaf(tree: PyTree) -> bool:
     return isinstance(tree, (list, tuple)) and any(_has_any_array_leaf(v) for v in tree)
 
 
-class Module:
+def _update_attr_value(
+    curr: ModuleAttrValue | None,
+    val: PyTree,
+    strict: bool,
+) -> ModuleAttrValue:
+    """Recursively update a module attribute, child module, or nested container from `val`.
+
+    Args:
+        curr: Existing attribute value on the target `Module` (if any).
+        val: Incoming `PyTree` replacement value.
+        strict: Whether child `Module.update` calls enforce existing keys.
+
+    Returns:
+        Updated `ModuleAttrValue` to store in the module's state dictionary.
+
+    """
+    if isinstance(curr, Module) and isinstance(val, dict):
+        curr.update(val, strict=strict)
+        return curr
+    if isinstance(curr, dict) and isinstance(val, dict):
+        new_dict: dict[str, ModuleAttrValue] = dict(curr)
+        for sub_k, sub_v in val.items():
+            new_dict[sub_k] = _update_attr_value(new_dict.get(sub_k), sub_v, strict)
+        return new_dict
+    if isinstance(curr, (list, tuple)) and isinstance(val, (list, tuple)):
+        updated_items: list[ModuleAttrValue] = [
+            *(
+                _update_attr_value(curr[idx], item_v, strict)
+                for idx, item_v in enumerate(val)
+                if idx < len(curr)
+            ),
+            *curr[len(val) :],
+        ]
+        if isinstance(curr, list):
+            curr[:] = updated_items
+            return curr
+        return tuple(updated_items)
+    return array_from_pytree_leaf(val, op_name="Module.update")
+
+
+class Module(metaclass=_ModuleMeta):
     """Base class for building neural network layers and models in `zero_mlx`."""
 
     _state: dict[str, ModuleAttrValue] | None = None
     _frozen: set[str] | None = None
+    _pending_children: list[Module] | None = None
 
     if TYPE_CHECKING:
         p: array | float
@@ -245,8 +492,35 @@ class Module:
 
     def __init__(self) -> None:
         """Initialize the `Module` state."""
-        self._state = {"training": True}
-        self._frozen = set()
+        _ = self._state_dict()
+
+    def _record_constructed_child(self, child: Module) -> None:
+        """Record a direct child `Module` constructed while `self` was on top of `_ACTIVE_MLX_MODULE_STACK`.
+
+        Args:
+            child: Child `Module` constructed during `self.__init__`.
+
+        """
+        if self._pending_children is None:
+            self._pending_children = []
+        self._pending_children.append(child)
+
+    def _finalize_constructed_children(self) -> None:
+        """Register any direct child `Module` constructed during `__init__` that was not bound via `ModuleAttr`."""
+        pending = self._pending_children
+        self._pending_children = None
+        if not pending:
+            return
+        known_ids: set[int] = {id(m) for m in self.modules()}
+        state = self._state_dict()
+        idx: int = 0
+        for child in pending:
+            if id(child) not in known_ids:
+                while f"child_{idx}" in state:
+                    idx += 1
+                state[f"child_{idx}"] = child
+                known_ids.update(id(m) for m in child.modules())
+                idx += 1
 
     @property
     def training(self) -> bool:
@@ -406,11 +680,11 @@ class Module:
             value: Attribute value.
 
         Returns:
-            True if `key` does not start with `'_'` and `value` is a `Module`, `list`, `tuple`, or `dict`.
+            True if `key` does not start with `'_'` and `value` is a `Module` or child container.
 
         """
         _ = module
-        return not key.startswith("_") and isinstance(value, (Module, list, tuple, dict))
+        return not key.startswith("_") and (isinstance(value, Module) or _is_param_container(value))
 
     @staticmethod
     def valid_parameter_filter(module: Module, key: str, value: ModuleAttrValue) -> bool:
@@ -422,11 +696,13 @@ class Module:
             value: Attribute value.
 
         Returns:
-            True if `key` is public and `value` is an `array` or child container.
+            True if `key` is public and `value` is an `array`, `Module`, or child container.
 
         """
         _ = module
-        return not key.startswith("_") and isinstance(value, (array, Module, list, tuple, dict))
+        return not key.startswith("_") and (
+            isinstance(value, (array, Module)) or _is_param_container(value)
+        )
 
     @staticmethod
     def trainable_parameter_filter(module: Module, key: str, value: ModuleAttrValue) -> bool:
@@ -470,7 +746,7 @@ class Module:
             is_leaf = (
                 is_leaf_fn(self, k, v)
                 if is_leaf_fn is not None
-                else not isinstance(v, (Module, list, tuple, dict))
+                else not (isinstance(v, Module) or _is_param_container(v))
             )
             if not is_leaf and isinstance(v, Module):
                 result[k] = v.filter_and_map(filter_fn, map_fn=map_fn, is_leaf_fn=is_leaf_fn)
@@ -589,16 +865,7 @@ class Module:
         for k, v in self._state_dict().items():
             if k.startswith("_"):
                 continue
-            if isinstance(v, Module):
-                mods[k] = v
-            elif isinstance(v, (list, tuple)):
-                for idx, item in enumerate(v):
-                    if isinstance(item, Module):
-                        mods[f"{k}.{idx}"] = item
-            elif isinstance(v, dict):
-                for sub_k, sub_item in v.items():
-                    if isinstance(sub_item, Module):
-                        mods[f"{k}.{sub_k}"] = sub_item
+            _collect_nested_modules(k, v, mods)
         return mods
 
     @property
@@ -640,7 +907,7 @@ class Module:
                 params[k] = v
             elif isinstance(v, Module):
                 params[k] = v.parameters()
-            elif isinstance(v, (list, tuple, dict)):
+            elif isinstance(v, (list, tuple, dict)) and _is_param_container(v):
                 params[k] = _extract_container_params(v, trainable_only=False)
         return params
 
@@ -660,7 +927,7 @@ class Module:
                 params[k] = v
             elif isinstance(v, Module):
                 params[k] = v.trainable_parameters()
-            elif isinstance(v, (list, tuple, dict)):
+            elif isinstance(v, (list, tuple, dict)) and _is_param_container(v):
                 extracted = _extract_container_params(v, trainable_only=True)
                 if _has_any_array_leaf(extracted):
                     params[k] = extracted
@@ -767,28 +1034,7 @@ class Module:
                 raise ValueError(
                     f"Module '{type(self).__name__}' has no parameter or submodule '{k}'"
                 )
-            curr = state.get(k)
-            if isinstance(v, dict) and isinstance(curr, Module):
-                curr.update(v, strict=strict)
-            elif isinstance(v, dict) and isinstance(curr, dict):
-                new_dict: dict[str, ModuleAttrValue] = dict(curr)
-                for sub_k, sub_v in v.items():
-                    sub_curr = new_dict.get(sub_k)
-                    if isinstance(sub_curr, Module) and isinstance(sub_v, dict):
-                        sub_curr.update(sub_v, strict=strict)
-                    else:
-                        new_dict[sub_k] = array_from_pytree_leaf(sub_v, op_name="Module.update")
-                state[k] = new_dict
-            elif isinstance(v, (list, tuple)) and isinstance(curr, list):
-                for idx, item_v in enumerate(v):
-                    sub_item = curr[idx]
-                    if isinstance(sub_item, Module) and isinstance(item_v, dict):
-                        sub_item.update(item_v, strict=strict)
-                    else:
-                        curr[idx] = array_from_pytree_leaf(item_v, op_name="Module.update")
-            else:
-                v_arr = array_from_pytree_leaf(v, op_name="Module.update")
-                state[k] = v_arr
+            state[k] = _update_attr_value(state.get(k), v, strict)
         return self
 
     def update_modules(self, modules: dict[str, Module]) -> Module:

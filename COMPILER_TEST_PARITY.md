@@ -281,6 +281,7 @@ This tracks which ml-switcheroo-compiler operations have a dedicated parity test
 | [x] | `GroupMean` |
 | [x] | `GroupNorm` |
 | [x] | `GroupVariance` |
+| [x] | `GroupedQueryAttention` |
 | [x] | `Gru` |
 | [x] | `Gumbel` |
 | [x] | `HardSilu` |
@@ -425,6 +426,7 @@ This tracks which ml-switcheroo-compiler operations have a dedicated parity test
 | [x] | `ModifiedBesselK1` |
 | [x] | `Moveaxis` |
 | [x] | `MultiDot` |
+| [x] | `MultiHeadAttention` |
 | [x] | `Multiply` |
 | [x] | `MultiplyNoNan` |
 | [x] | `MultivariateNormal` |
