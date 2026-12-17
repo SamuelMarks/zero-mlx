@@ -6,24 +6,36 @@ import copy
 import importlib
 import os
 import pathlib
+import subprocess
+import sys
+from typing import Sequence
 
+from ml_switcheroo_compiler import FrozenTensorArchive
 from ml_switcheroo_compiler.backends.eager_registry import ShapeProtocol
-from ml_switcheroo_compiler.backends.registry import get_active_backend
+from ml_switcheroo_compiler.backends.registry import BackendRegistry, get_active_backend
 from ml_switcheroo_compiler.contracts.conversion_pipeline import (
     trace_functionalized_module_to_proven_graph,
 )
 from ml_switcheroo_compiler.core.config import ConfigContext, config as compiler_config
 from ml_switcheroo_compiler.core.dtype import DType as CDType
+from ml_switcheroo_compiler.core.errors import AutodiffFault
 from ml_switcheroo_compiler.core.tensor import Tensor, TensorConfig
+from ml_switcheroo_compiler.grad.typeclasses import DifferentiableOpDictionary
 from ml_switcheroo_compiler.interpreter.eager_ir import (
     eager_ir_audit_scope,
     get_eager_ir_proven_graphs,
     get_eager_ir_step_count,
     reset_eager_ir_telemetry,
 )
-from ml_switcheroo_compiler.core.errors import AutodiffFault
 import ml_switcheroo_compiler.ops as sops
 from ml_switcheroo_compiler.tracing import ProxyTensor, TracerSession
+from ml_switcheroo_compiler.transforms.autodiff_rules.common import (
+    UnconnectedGradients,
+    _DIFFERENTIABLE_OP_WITNESSES,
+)
+from ml_switcheroo_compiler.transforms.autodiff_rules.jvp_registry import _JVP_REGISTRY
+from ml_switcheroo_compiler.transforms.autodiff_rules.vjp_registry import _VJP_REGISTRY
+from ml_switcheroo_compiler.verification import lower_and_verify_backend, trace_and_verify_module
 from ml_switcheroo_ir import (
     DType as IrDType,
     LogicalEdge,
@@ -34,10 +46,19 @@ from ml_switcheroo_ir import (
     TensorSpec,
 )
 from ml_switcheroo_ir.typeclasses import Err, Ok
+from ml_switcheroo_ir.validation.grounding import audit_graph_grounding
 import pytest
 
 import zero_mlx as mx
-from zero_mlx._contracts import ZERO_MLX_DIALECT_CONTRACT, functionalize_mlx_module
+from zero_mlx._contracts import (
+    ZERO_MLX_DIALECT_CONTRACT,
+    _assign_container_path_leaf,
+    _canonicalize_traced_graph_nodes,
+    _infer_constant_onnx_dtype_code,
+    _resolve_node_alias,
+    functionalize_mlx_module,
+    hydrate_mlx_module_from_archive,
+)
 from zero_mlx._narrow import (
     SymbolicDim,
     array_from_pytree_leaf,
@@ -1265,24 +1286,33 @@ def test_autodiff_rules_symbolic_branches_and_edge_paths(
     assert mx_new_ops._extract_int_dims_from_meta(g_aux, "missing") == ()
     g_aux.nodes["sym_n"] = LogicalNode(id="sym_n", op_type="Input", shape_metadata=("B", 2))
     assert mx_new_ops._extract_int_dims_from_meta(g_aux, "sym_n") == ()
-    p_node = LogicalNode(id="pn", op_type="Permute", inputs=["sym_n"], attributes={})
-    _ = mx_new_ops._permute_vjp_rule(g_aux, p_node, "sym_n")
     s_node = LogicalNode(id="sn", op_type="Sum", inputs=["sym_n"], attributes={"axis": "bad"})
-    _ = mx_new_ops._sum_vjp_rule(g_aux, s_node, "sym_n")
+    assert mx_new_ops._sum_vjp_rule(g_aux, s_node, "sym_n") == ("sym_n",)
     g_aux.nodes["c_n"] = LogicalNode(id="c_n", op_type="Input", shape_metadata=(2, 2))
-    _ = mx_new_ops._reduce_broadcast_grad(g_aux, "c_n", (4,), (1, 4))
     s_node2 = LogicalNode(id="sn2", op_type="Sum", inputs=["c_n"], attributes={"axis": "bad"})
-    _ = mx_new_ops._sum_vjp_rule(g_aux, s_node2, "c_n")
-    m_node = LogicalNode(id="mn", op_type="Max", inputs=["c_n"], attributes={"axis": "bad"})
-    _ = mx_new_ops._reduce_extrema_vjp_rule(g_aux, m_node, "c_n")
+    assert len(mx_new_ops._sum_vjp_rule(g_aux, s_node2, "c_n")) == 1
+    s_node3 = LogicalNode(
+        id="sn3", op_type="Sum", inputs=["c_n"], attributes={"axis": [0, 1], "keepdims": True}
+    )
+    assert len(mx_new_ops._sum_vjp_rule(g_aux, s_node3, "c_n")) == 1
+    s_node4 = LogicalNode(id="sn4", op_type="Sum", inputs=["c_n"], attributes={"axis": 0})
+    assert len(mx_new_ops._sum_vjp_rule(g_aux, s_node4, "c_n")) == 1
+    m_node = LogicalNode(id="mn", op_type="ReduceMax", inputs=["c_n"], attributes={"axis": "bad"})
+    assert len(mx_new_ops._reduce_extrema_vjp_rule(g_aux, m_node, "c_n")) == 1
+    m_node_i = LogicalNode(id="mn_i", op_type="ReduceMax", inputs=["c_n"], attributes={"axis": 0})
+    assert len(mx_new_ops._reduce_extrema_vjp_rule(g_aux, m_node_i, "c_n")) == 1
+    m_node2 = LogicalNode(
+        id="mn2", op_type="ReduceMin", inputs=["c_n"], attributes={"axis": [0], "keepdims": True}
+    )
+    assert len(mx_new_ops._reduce_extrema_vjp_rule(g_aux, m_node2, "c_n")) == 1
+    m_node3 = LogicalNode(id="mn3", op_type="ReduceMax", inputs=["c_n"], attributes={})
+    assert len(mx_new_ops._reduce_extrema_vjp_rule(g_aux, m_node3, "c_n")) == 1
+    d_node = LogicalNode(id="dn", op_type="BitwiseAnd", inputs=["c_n", "c_n"])
+    assert mx_new_ops._discrete_zero_vjp_rule(g_aux, d_node, "c_n") == (
+        UnconnectedGradients.ZERO,
+        UnconnectedGradients.ZERO,
+    )
     _ = mx_new_ops._ensure_outer_node_id(array([1.0]), g_aux, "eag")
-    _ = mx_new_ops._concat_jvp_rule(
-        g_aux, LogicalNode(id="cn", op_type="Concat", inputs=["c_n"]), "c_n"
-    )
-    _ = mx_new_ops._permute_jvp_rule(g_aux, p_node, "c_n")
-    _ = mx_new_ops._cast_jvp_rule(
-        g_aux, LogicalNode(id="csn", op_type="Cast", inputs=["c_n"]), "c_n"
-    )
 
     with pytest.raises(ValueError, match="ad_err"):
         mx_new_ops._unwrap_proven_ad(
@@ -1309,3 +1339,701 @@ def test_autodiff_rules_symbolic_branches_and_edge_paths(
     )
     with pytest.raises(RuntimeError):
         _evaluate_trace_record(bad_rec, (), {})
+
+
+def test_vjp_registry_import_hygiene_binary_max_min_and_matmul_1d() -> None:
+    """Verify import-time `_VJP_REGISTRY` hygiene, binary ONNX `Max`/`Min`, `_mlx_autodiff_scope`, and 1-D `@`."""
+    sub_code = (
+        "import importlib.util\n"
+        "import ml_switcheroo_compiler.transforms.autodiff_rules\n"
+        "from ml_switcheroo_compiler.transforms.autodiff_rules.vjp_registry import _VJP_REGISTRY\n"
+        "from ml_switcheroo_compiler.transforms.autodiff_rules.jvp_registry import _JVP_REGISTRY\n"
+        "from ml_switcheroo_compiler.transforms.autodiff import grad_proven\n"
+        "from ml_switcheroo_compiler.backends.registry import get_active_backend\n"
+        "import ml_switcheroo_compiler.ops as sops\n"
+        "from ml_switcheroo_compiler.core.dtype import DType as CDType\n"
+        "from ml_switcheroo_ir import LogicalEdge, LogicalGraph, LogicalNode, Ok\n"
+        "before_vjp = dict(_VJP_REGISTRY)\n"
+        "before_jvp = dict(_JVP_REGISTRY)\n"
+        "if importlib.util.find_spec('zero_flax') is not None:\n"
+        "    import zero_flax\n"
+        "import zero_mlx as zmx\n"
+        "if importlib.util.find_spec('zero_flax') is not None:\n"
+        "    import importlib\n"
+        "    importlib.reload(zero_flax)\n"
+        "assert dict(_VJP_REGISTRY) == before_vjp\n"
+        "assert dict(_JVP_REGISTRY) == before_jvp\n"
+        "assert 'ReduceMax' not in _VJP_REGISTRY and 'Sum' not in _VJP_REGISTRY\n"
+        "be = get_active_backend()\n"
+        "a = sops.array([1.0, 5.0, 2.0], dtype=CDType.Float32).data\n"
+        "b = sops.array([3.0, 2.0, 4.0], dtype=CDType.Float32).data\n"
+        "c = sops.array([0.0, 6.0, 1.0], dtype=CDType.Float32).data\n"
+        "assert list(be.execute_op('Max', a, b)) == [3.0, 5.0, 4.0]\n"
+        "assert list(be.execute_op('Max', a, b, c)) == [3.0, 6.0, 4.0]\n"
+        "assert list(be.execute_op('Min', a, b)) == [1.0, 2.0, 2.0]\n"
+        "assert list(be.execute_op('Min', a, b, c)) == [0.0, 2.0, 1.0]\n"
+        "g = LogicalGraph(\n"
+        "    name='bin_max',\n"
+        "    inputs=['x', 'y'],\n"
+        "    nodes={\n"
+        "        'x': LogicalNode(id='x', op_type='Input', shape_metadata=(2,)),\n"
+        "        'y': LogicalNode(id='y', op_type='Input', shape_metadata=(2,)),\n"
+        "        'm': LogicalNode(id='m', op_type='Max', inputs=['x', 'y'], shape_metadata=(2,)),\n"
+        "        'l': LogicalNode(id='l', op_type='ReduceSum', inputs=['m'], shape_metadata=()),\n"
+        "    },\n"
+        "    edges=[\n"
+        "        LogicalEdge(source='x', target='m', target_idx=0),\n"
+        "        LogicalEdge(source='y', target='m', target_idx=1),\n"
+        "        LogicalEdge(source='m', target='l', target_idx=0),\n"
+        "    ],\n"
+        "    outputs=['l'],\n"
+        ")\n"
+        "assert isinstance(grad_proven(g, ['x', 'y'], 'l'), Ok)\n"
+        "gx = zmx.grad(lambda *p: zmx.max(p[0]))(zmx.array([1.0, 4.0, 2.0]))\n"
+        "assert isinstance(gx, zmx.array) and gx.tolist() == [0.0, 1.0, 0.0]\n"
+        "assert set(zmx.new_ops._MLX_CUSTOM_VJPS).isdisjoint(_VJP_REGISTRY)\n"
+    )
+    env = dict(os.environ)
+    src_path = str(pathlib.Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = (
+        f"{src_path}{os.pathsep}{env['PYTHONPATH']}" if "PYTHONPATH" in env else src_path
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", sub_code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Subprocess VJP hygiene failed:\n{proc.stderr}"
+
+    # Verify _mlx_autodiff_scope restores pre-existing custom rule and witness entries
+    def _dummy_vjp(
+        graph: LogicalGraph,
+        node: LogicalNode,
+        cot: str,
+        /,
+    ) -> tuple[str | UnconnectedGradients, ...]:
+        """Return upstream cotangent unchanged for scope restoration test.
+
+        Args:
+            graph: Reverse-mode `LogicalGraph`.
+            node: Target `LogicalNode`.
+            cot: Upstream cotangent node ID.
+
+        Returns:
+            1-tuple `(cot,)`.
+
+        """
+        _ = (graph, node)
+        return (cot,)
+
+    def _dummy_jvp(
+        graph: LogicalGraph,
+        node: LogicalNode,
+        tangents: Sequence[str] | str,
+        /,
+    ) -> str:
+        """Return first tangent ID unchanged for JVP scope restoration test.
+
+        Args:
+            graph: Forward-mode `LogicalGraph`.
+            node: Target `LogicalNode`.
+            tangents: Incoming tangent ID(s).
+
+        Returns:
+            First tangent ID string.
+
+        """
+        _ = (graph, node)
+        return tangents if isinstance(tangents, str) else str(tangents[0])
+
+    dummy_witness = DifferentiableOpDictionary(
+        op_name="Sum",
+        primal_fn=lambda xs: (xs[0],),
+        jvp_fn=lambda xs, ts: (ts[0],),
+        vjp_fn=lambda xs, cs: (cs[0],),
+        jvp_rule=None,
+        vjp_rule=_dummy_vjp,
+    )
+    _VJP_REGISTRY["Sum"] = _dummy_vjp
+    _JVP_REGISTRY["Cast"] = _dummy_jvp
+    _DIFFERENTIABLE_OP_WITNESSES["Sum"] = dummy_witness
+    try:
+        with mx_new_ops._mlx_autodiff_scope():
+            assert _VJP_REGISTRY["Sum"] is mx_new_ops._sum_vjp_rule
+            assert _JVP_REGISTRY["Cast"] is mx_new_ops._linear_unary_jvp_rule
+        assert _VJP_REGISTRY["Sum"] is _dummy_vjp
+        assert _JVP_REGISTRY["Cast"] is _dummy_jvp
+        assert _DIFFERENTIABLE_OP_WITNESSES["Sum"] is dummy_witness
+    finally:
+        _VJP_REGISTRY.pop("Sum", None)
+        _JVP_REGISTRY.pop("Cast", None)
+        _DIFFERENTIABLE_OP_WITNESSES.pop("Sum", None)
+    assert isinstance(
+        mx_new_ops._linear_unary_jvp_rule(
+            LogicalGraph(name="j1"), LogicalNode(id="c1", op_type="Cast", inputs=["x"]), "tx"
+        ),
+        str,
+    )
+    assert isinstance(
+        mx_new_ops._concat_jvp_rule(
+            LogicalGraph(name="j2"), LogicalNode(id="cat1", op_type="Concat", inputs=["x"]), "tx"
+        ),
+        str,
+    )
+
+    assert mx_new_ops._is_eager_reduce_axis_arg(0) is True
+    assert mx_new_ops._is_eager_reduce_axis_arg(True) is False
+    assert mx_new_ops._is_eager_reduce_axis_arg((0, 1)) is True
+    assert mx_new_ops._is_eager_reduce_axis_arg((0, True)) is False
+    assert mx_new_ops._is_eager_reduce_axis_arg("axis") is False
+
+    active_be = get_active_backend()
+    v1 = sops.array([[1.0, 4.0], [3.0, 2.0]], dtype=CDType.Float32).data
+    rmax_all = active_be.execute_op("ReduceMax", v1)
+    rmin_all = active_be.execute_op("ReduceMin", v1)
+    rmax_ax0 = active_be.execute_op("ReduceMax", v1, 0)
+    rmin_ax1 = active_be.execute_op("ReduceMin", v1, 1)
+    assert isinstance(rmax_all, ShapeProtocol) and array(rmax_all).item() == 4.0
+    assert isinstance(rmin_all, ShapeProtocol) and array(rmin_all).item() == 1.0
+    assert isinstance(rmax_ax0, ShapeProtocol) and array(rmax_ax0).tolist() == [3.0, 4.0]
+    assert isinstance(rmin_ax1, ShapeProtocol) and array(rmin_ax1).tolist() == [1.0, 2.0]
+    assert active_be.execute_op("Max", 2.0, 5.0) == 5.0
+    assert active_be.execute_op("Max", 2.0, 5.0, 7.0) == 7.0
+    assert active_be.execute_op("Min", 2.0, 5.0) == 2.0
+    assert active_be.execute_op("Min", 2.0, 5.0, 1.0) == 1.0
+
+    # 1-D @ 1-D, 1-D @ 2-D, 2-D @ 1-D matmul and reverse-mode autodiff
+    vec_a = array([1.0, 2.0, 3.0])
+    vec_b = array([4.0, 5.0, 6.0])
+    mat_m = array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+    assert float((vec_a @ vec_b).item().real) == 32.0
+    assert (vec_a @ mat_m).tolist() == [22.0, 28.0]
+    assert (mat_m.T @ vec_a).tolist() == [22.0, 28.0]
+    g_dot = mx.grad(lambda *p, **kw: p[0] @ vec_b)(vec_a)
+    g_vm = mx.grad(lambda *p, **kw: mx.sum(p[0] @ mat_m))(vec_a)
+    g_mv = mx.grad(lambda *p, **kw: mx.sum(mat_m.T @ p[0]))(vec_a)
+    assert isinstance(g_dot, array) and g_dot.tolist() == [4.0, 5.0, 6.0]
+    assert isinstance(g_vm, array) and g_vm.tolist() == [3.0, 7.0, 11.0]
+    assert isinstance(g_mv, array) and g_mv.tolist() == [3.0, 7.0, 11.0]
+
+    # Exercise traced last-axis tree reduction helper branches (scalar, non-last axis, odd width=7, width=1, >256, symbolic)
+    import zero_mlx.ops as mx_ops
+
+    assert mx_ops._resolve_traced_last_axis_width(array(1.0), -1) is None
+    assert mx_ops._resolve_traced_last_axis_width(mx.ones((2, 3)), 0) is None
+    assert mx_ops._resolve_traced_last_axis_width(mx.ones((2, 3)), (0,)) is None
+    assert mx_ops._resolve_traced_last_axis_width(mx.ones((2, 3)), None) is None
+    assert mx_ops._resolve_traced_last_axis_width(mx.ones((2, 300)), -1) is None
+    sym_tail = array(
+        Tensor(ProxyTensor("st", (2, "D"), "float32"), TensorConfig((2, "D"), CDType.Float32)),
+        dtype=mx.float32,
+    )
+    assert mx_ops._resolve_traced_last_axis_width(sym_tail, -1) is None
+    assert mx_ops._traced_last_axis_tree_reduce(array([[5.0]]), 1, use_max=True).tolist() == [[5.0]]
+    odd7 = array([[1.0, 7.0, 2.0, 6.0, 3.0, 5.0, 4.0]])
+    assert mx_ops._traced_last_axis_tree_reduce(odd7, 7, use_max=True).tolist() == [[7.0]]
+    assert mx_ops._traced_last_axis_tree_reduce(odd7, 7, use_max=False).tolist() == [[28.0]]
+    comp_sm_ax0 = mx.compile(lambda *a, **kw: mx.softmax(a[0], axis=0))(
+        array([[1.0, 2.0], [1.0, 2.0]])
+    )
+    assert isinstance(comp_sm_ax0, array) and bool(
+        mx.allclose(comp_sm_ax0, array([[0.5, 0.5], [0.5, 0.5]])).item()
+    )
+    comp_mean_nk = mx.compile(lambda *a, **kw: mx.mean(a[0], axis=-1, keepdims=False))(
+        array([[2.0, 4.0]])
+    )
+    assert isinstance(comp_mean_nk, array) and comp_mean_nk.tolist() == [3.0]
+    # Single-batch 3-D @ 3-D traced matmul (batch_count == 1) and large batch (> 32) fallback
+    comp_mm1 = mx.compile(lambda *a, **kw: a[0] @ a[1])(mx.ones((1, 2, 3)), mx.ones((1, 3, 2)))
+    assert isinstance(comp_mm1, array) and comp_mm1.shape == (1, 2, 2)
+    comp_mm33 = mx.compile(lambda *a, **kw: a[0] @ a[1])(mx.ones((33, 1, 1)), mx.ones((33, 1, 1)))
+    assert isinstance(comp_mm33, array) and comp_mm33.shape == (33, 1, 1)
+
+
+def test_eval_batchnorm_zero_centered_rmsnorm_buffer_rope_mha_and_gqa() -> None:
+    """Test eval-mode `BatchNorm`, `RMSNorm(zero_centered=True)`, buffer-backed `RoPE`, `MultiHeadAttention`, and `GroupedQueryAttention`."""
+    bn = nn.BatchNorm(4)
+    _ = bn(mx.ones((2, 4)))
+    bn.eval()
+    bn_traced = trace_functionalized_module_to_proven_graph(
+        ZERO_MLX_DIALECT_CONTRACT,
+        bn,
+        (TensorSpec(shape=(2, 4), dtype=IrDType.float32),),
+    )
+    assert isinstance(bn_traced, Ok)
+    bn_ops = {n.op_type for n in bn_traced.value.ordered_nodes}
+    assert bn_ops.isdisjoint({"ReduceSum", "ReduceMean", "Sum", "Mean"})
+
+    bn_notrack = nn.BatchNorm(4, track_running_stats=False)
+    bn_notrack.eval()
+    assert bn_notrack(array([[1.0, 2.0, 3.0, 4.0], [3.0, 4.0, 5.0, 6.0]])).shape == (2, 4)
+
+    rms_zc = nn.RMSNorm(4, eps=1e-6, zero_centered=True)
+    assert rms_zc.weight.tolist() == [0.0, 0.0, 0.0, 0.0]
+    assert rms_zc(array([1.0, 1.0, 1.0, 1.0])).shape == (4,)
+    assert bool(mx.allclose(rms_zc(mx.ones((1, 2, 4))), mx.ones((1, 2, 4)), atol=1e-4).item())
+
+    # RoPE buffer precomputation, zero list Constant nodes, and fallback branches
+    rope = nn.RoPE(4, traditional=True, base=10000.0, max_seq_len=8)
+    rope_traced = trace_functionalized_module_to_proven_graph(
+        ZERO_MLX_DIALECT_CONTRACT,
+        rope,
+        (TensorSpec(shape=(1, 2, 3, 4), dtype=IrDType.float32),),
+    )
+    assert isinstance(rope_traced, Ok)
+    list_consts = [
+        n
+        for n in rope_traced.value.ordered_nodes
+        if n.op_type == "Constant" and isinstance(n.attributes.get("value"), (list, tuple))
+    ]
+    assert list_consts == []
+    assert rope(mx.ones((1, 2, 3, 4)), offset=10).shape == (1, 2, 3, 4)
+    rope_no_cache = nn.RoPE(4, max_seq_len=0)
+    assert rope_no_cache(mx.ones((1, 3, 4))).shape == (1, 3, 4)
+    rope_freqs = nn.RoPE(4, freqs=array([1.0, 2.0]), max_seq_len=4)
+    assert rope_freqs(mx.ones((1, 2, 4))).shape == (1, 2, 4)
+    assert rope_freqs(mx.ones((1, 2, 4)), offset=5).shape == (1, 2, 4)
+
+    # MultiHeadAttention strict Linear typing, validation errors, and GQA/QK-norm/RoPE/is_causal options
+    with pytest.raises(ValueError, match="num_heads"):
+        nn.MultiHeadAttention(dims=8, num_heads=0)
+    with pytest.raises(ValueError, match="divisible by num_heads"):
+        nn.MultiHeadAttention(dims=10, num_heads=4)
+    with pytest.raises(ValueError, match="value_dims"):
+        nn.MultiHeadAttention(dims=8, num_heads=4, num_kv_heads=2, value_dims=3)
+
+    mha = nn.MultiHeadAttention(
+        dims=8,
+        num_heads=4,
+        value_dims=4,
+        num_kv_heads=2,
+        head_dim=2,
+        use_qk_norm=True,
+        rope_theta=10000.0,
+        max_seq_len=4,
+        is_causal=True,
+    )
+    assert isinstance(mha.query_proj, nn.Linear)
+    assert isinstance(mha.key_proj, nn.Linear)
+    assert isinstance(mha.value_proj, nn.Linear)
+    assert isinstance(mha.out_proj, nn.Linear)
+    x_mha = mx.ones((1, 3, 8))
+    assert mha(x_mha, x_mha, x_mha).shape == (1, 3, 8)
+    assert mha(x_mha, x_mha, x_mha, mask=mx.zeros((1, 1, 3, 3))).shape == (1, 3, 8)
+    assert mha(mx.ones((1, 5, 8)), mx.ones((1, 5, 8)), mx.ones((1, 5, 8))).shape == (1, 5, 8)
+    mha_nocache = nn.MultiHeadAttention(dims=4, num_heads=2, max_seq_len=0, is_causal=True)
+    assert mha_nocache(mx.ones((1, 2, 4)), mx.ones((1, 2, 4)), mx.ones((1, 2, 4))).shape == (
+        1,
+        2,
+        4,
+    )
+
+    # GroupedQueryAttention validation, property aliases, masks, and cross-attention
+    with pytest.raises(ValueError, match="num_heads"):
+        nn.GroupedQueryAttention(dims=8, num_heads=4, num_kv_heads=3)
+    with pytest.raises(ValueError, match="divisible by num_heads"):
+        nn.GroupedQueryAttention(dims=10, num_heads=4)
+
+    gqa_plain = nn.GroupedQueryAttention(
+        dims=8,
+        num_heads=2,
+        bias=True,
+        use_qk_norm=False,
+        rope_theta=None,
+        max_seq_len=0,
+        is_causal=False,
+    )
+    gqa_plain.q_proj = gqa_plain.q_proj
+    gqa_plain.k_proj = gqa_plain.k_proj
+    gqa_plain.v_proj = gqa_plain.v_proj
+    gqa_plain.o_proj = gqa_plain.o_proj
+    assert gqa_plain(
+        mx.ones((1, 3, 8)), keys=mx.ones((1, 3, 8)), values=mx.ones((1, 3, 8))
+    ).shape == (
+        1,
+        3,
+        8,
+    )
+    gqa_causal = nn.GroupedQueryAttention(
+        dims=8,
+        num_heads=4,
+        num_kv_heads=2,
+        head_dim=2,
+        use_qk_norm=True,
+        rope_theta=10000.0,
+        max_seq_len=4,
+        is_causal=True,
+    )
+    assert gqa_causal(mx.ones((1, 3, 8)), mask=mx.zeros((1, 1, 3, 3))).shape == (1, 3, 8)
+    assert gqa_causal(mx.ones((1, 3, 8)), offset=3).shape == (1, 3, 8)
+
+
+def test_hydrate_mlx_module_from_archive_and_canonicalize_graph_branches() -> None:
+    """Verify `hydrate_mlx_module_from_archive` (`Ok` + all `Err` branches) and `_canonicalize_traced_graph_nodes`."""
+
+    class HydrateTarget(nn.Module):
+        """Composite module exercising linear, conv, batchnorm buffers, GQA aliases, and list/tuple/dict leaves."""
+
+        def __init__(self) -> None:
+            """Initialize `HydrateTarget`."""
+            super().__init__()
+            self.conv = nn.Conv2d(2, 3, kernel_size=2, bias=True)
+            self.bn = nn.BatchNorm(3)
+            self.fc = nn.Linear(3, 2, bias=True)
+            self.attn = nn.GroupedQueryAttention(dims=4, num_heads=2, max_seq_len=2, is_causal=True)
+            self.seq_list = [array([0.0, 0.0])]
+            self.seq_tuple = (array([0.0, 0.0]),)
+            self.map_leaf = {" nested ": {"v": array([0.0, 0.0])}}
+
+    mod = HydrateTarget()
+    archive = FrozenTensorArchive.from_dict(
+        {
+            "conv_w_hwio": tuple(float(i) for i in range(2 * 2 * 2 * 3)),
+            "conv_b": (0.1, 0.2, 0.3),
+            "bn_rm": (1.0, 2.0, 3.0),
+            "fc_w_in_out": (1.0, 2.0, 3.0, 4.0, 5.0, 6.0),
+            "attn_qw": tuple(0.25 for _ in range(16)),
+            "vec2": (7.0, 8.0),
+        }
+    )
+    ok_res = hydrate_mlx_module_from_archive(
+        mod,
+        archive,
+        {
+            "conv.weight": "conv_w_hwio",
+            "conv_b": "conv.bias",
+            "bn.running_mean": "bn_rm",
+            "fc.weight": "fc_w_in_out",
+            "attn.q_proj.weight": "attn_qw",
+            "seq_list.0": "vec2",
+            "seq_tuple.0": "vec2",
+            "map_leaf. nested .v": "vec2",
+        },
+        transpose_linear=("fc.weight",),
+        permute_conv_hwio_to_ohwi=("conv.weight",),
+    )
+    assert isinstance(ok_res, Ok)
+    assert mod.fc.weight.tolist() == [[1.0, 3.0, 5.0], [2.0, 4.0, 6.0]]
+    assert mod.bn.running_mean is not None and mod.bn.running_mean.tolist() == [1.0, 2.0, 3.0]
+    assert mod.seq_list[0].tolist() == [7.0, 8.0]
+    assert mod.seq_tuple[0].tolist() == [7.0, 8.0]
+    leaf_res = _assign_container_path_leaf(array([1.0]), ("ignored",), array([9.0]))
+    assert isinstance(leaf_res, array) and leaf_res.tolist() == [9.0]
+
+    assert isinstance(
+        hydrate_mlx_module_from_archive(mod, archive, {"nonexistent.path": "vec2"}),
+        Err,
+    )
+    assert isinstance(
+        hydrate_mlx_module_from_archive(mod, archive, {"fc.bias": "missing_key"}),
+        Err,
+    )
+    assert isinstance(
+        hydrate_mlx_module_from_archive(mod, archive, {"fc.weight": "vec2"}),
+        Err,
+    )
+    assert isinstance(
+        hydrate_mlx_module_from_archive(
+            mod, archive, {"fc.bias": "vec2"}, transpose_linear=("fc.bias",)
+        ),
+        Err,
+    )
+    assert isinstance(
+        hydrate_mlx_module_from_archive(
+            mod, archive, {"fc.bias": "vec2"}, permute_conv_hwio_to_ohwi=("fc.bias",)
+        ),
+        Err,
+    )
+
+    # Exercise _resolve_node_alias, _infer_constant_onnx_dtype_code, and _canonicalize_traced_graph_nodes branches
+    assert _resolve_node_alias("a:0", {"a": "b", "b": "c:1"}) == "c:1"
+    assert _infer_constant_onnx_dtype_code([]) is None
+    assert _infer_constant_onnx_dtype_code([True]) == 9
+    assert _infer_constant_onnx_dtype_code([[3]]) == 6
+    assert _infer_constant_onnx_dtype_code("txt") is None
+
+    from zero_mlx._contracts import (
+        _extract_container_registered_buffers,
+        _extract_registered_buffers,
+    )
+    import zero_mlx.ops as mx_ops
+
+    class NestedBufContainers(nn.Module):
+        """Module holding nested list and dict containers of buffer-bearing `RoPE` submodules."""
+
+        def __init__(self) -> None:
+            """Initialize `NestedBufContainers`."""
+            super().__init__()
+            self.seq_nested = [[nn.RoPE(4, max_seq_len=2)]]
+            self.map_nested = {
+                "direct": nn.RoPE(4, max_seq_len=2),
+                "inner": {"deep": nn.RoPE(4, max_seq_len=2)},
+                "empty": nn.RoPE(4, max_seq_len=0),
+            }
+
+    nbc = NestedBufContainers()
+    reg_bufs = _extract_registered_buffers(nbc)
+    assert "seq_nested" in reg_bufs and "map_nested" in reg_bufs
+    assert _extract_container_registered_buffers(array([1.0])) == {}
+    det_pt = Tensor(ProxyTensor("untracked", (2,), "float32"), TensorConfig((2,), CDType.Float32))
+    with TracerSession("extrema_det"):
+        assert mx_ops._canonicalize_traced_extrema_reduce(
+            mx.ones((2, 2)), det_pt, "ReduceMax", axis=0, keepdims=False
+        ).shape == (2,)
+
+    cg = LogicalGraph(
+        name="canon_test",
+        inputs=["x", "m", "s_unk"],
+        input_specs={
+            "x": TensorSpec(shape=(2, 3), dtype=IrDType.float32),
+            "m": TensorSpec(shape=(2, 3), dtype=IrDType.bool),
+            "s_unk": TensorSpec(shape=(2, 3), dtype=IrDType.string),
+        },
+        nodes={
+            "x": LogicalNode(
+                id="x", op_type="Input", attributes={"dtype": "float32"}, shape_metadata=(2, 3)
+            ),
+            "m": LogicalNode(
+                id="m", op_type="Input", attributes={"dtype": "bool"}, shape_metadata=(2, 3)
+            ),
+            "s_unk": LogicalNode(
+                id="s_unk", op_type="Input", attributes={"dtype": "string"}, shape_metadata=(2, 3)
+            ),
+            "in_nodt": LogicalNode(
+                id="in_nodt", op_type="Input", attributes={}, shape_metadata=None
+            ),
+            "k_empty": LogicalNode(
+                id="k_empty", op_type="Constant", inputs=[], attributes={"value": []}
+            ),
+            "rnd_no_in": LogicalNode(id="rnd_no_in", op_type="RandomUniform", inputs=[]),
+            "c_unk": LogicalNode(
+                id="c_unk",
+                op_type="Cast",
+                inputs=["in_nodt"],
+                attributes={"to": "custom_unknown"},
+            ),
+            "wh_unk": LogicalNode(
+                id="wh_unk",
+                op_type="Where",
+                inputs=["m", "in_nodt", "in_nodt"],
+            ),
+            "neg_unk": LogicalNode(id="neg_unk", op_type="Neg", inputs=["in_nodt"]),
+            "c_noop": LogicalNode(
+                id="c_noop",
+                op_type="Cast",
+                inputs=["x"],
+                attributes={"dtype": "float32"},
+                shape_metadata=(2, 3),
+            ),
+            "c_i32": LogicalNode(
+                id="c_i32",
+                op_type="Cast",
+                inputs=["c_noop"],
+                attributes={"to": "int32"},
+                shape_metadata=(2, 3),
+            ),
+            "c_f32": LogicalNode(
+                id="c_f32",
+                op_type="Cast",
+                inputs=["c_i32"],
+                attributes={"dtype": CDType.Float32},
+                shape_metadata=(2, 3),
+            ),
+            "sq": LogicalNode(id="sq", op_type="Square", inputs=["c_f32"], shape_metadata=(2, 3)),
+            "perm_empty": LogicalNode(
+                id="perm_empty",
+                op_type="Permute",
+                inputs=["sq"],
+                attributes={},
+                shape_metadata=(3, 2),
+            ),
+            "perm_back": LogicalNode(
+                id="perm_back",
+                op_type="Permute",
+                inputs=["perm_empty"],
+                attributes={"dims": [1, 0]},
+                shape_metadata=(2, 3),
+            ),
+            "k1": LogicalNode(
+                id="k1",
+                op_type="Constant",
+                inputs=[],
+                attributes={"value": 1.0, "dtype": "float32"},
+                shape_metadata=(),
+            ),
+            "mul1": LogicalNode(
+                id="mul1", op_type="Multiply", inputs=["perm_back", "k1"], shape_metadata=(2, 3)
+            ),
+            "sub1": LogicalNode(
+                id="sub1", op_type="Subtract", inputs=["mul1", "k1"], shape_metadata=(2, 3)
+            ),
+            "eq1": LogicalNode(
+                id="eq1", op_type="Equal", inputs=["sub1", "mul1"], shape_metadata=(2, 3)
+            ),
+            "wh1": LogicalNode(
+                id="wh1", op_type="Where", inputs=["eq1", "sub1", "mul1"], shape_metadata=(2, 3)
+            ),
+            "am1": LogicalNode(id="am1", op_type="ArgMax", inputs=["wh1"], shape_metadata=(2,)),
+            "sum_int": LogicalNode(
+                id="sum_int",
+                op_type="Sum",
+                inputs=["wh1"],
+                attributes={"axis": 1, "keepdims": True},
+                shape_metadata=(2, 1),
+            ),
+            "sum_tup": LogicalNode(
+                id="sum_tup",
+                op_type="Sum",
+                inputs=["wh1"],
+                attributes={"axis": [1], "keepdims": True},
+                shape_metadata=(2, 1),
+            ),
+            "rsum": LogicalNode(
+                id="rsum", op_type="ReduceSum", inputs=["sum_tup"], shape_metadata=(2, 1)
+            ),
+            "rshp": LogicalNode(
+                id="rshp",
+                op_type="Reshape",
+                inputs=["wh1"],
+                attributes={"newshape": [6]},
+                shape_metadata=(6,),
+            ),
+            "rshp_ready": LogicalNode(
+                id="rshp_ready",
+                op_type="Reshape",
+                inputs=["rshp"],
+                attributes={"shape": [6]},
+                shape_metadata=(6,),
+            ),
+            "usq": LogicalNode(
+                id="usq",
+                op_type="Unsqueeze",
+                inputs=["rshp_ready"],
+                attributes={"axis": 0},
+                shape_metadata=(1, 6),
+            ),
+            "sl_neg": LogicalNode(
+                id="sl_neg",
+                op_type="Slice",
+                inputs=["wh1"],
+                attributes={"starts": [-2], "ends": [-1], "axes": [-1]},
+                shape_metadata=(2, 1),
+            ),
+            "sl_over": LogicalNode(
+                id="sl_over",
+                op_type="Slice",
+                inputs=["wh1"],
+                attributes={"starts": [0], "ends": [99], "axes": [-1]},
+                shape_metadata=(2, 3),
+            ),
+        },
+        outputs=["c_noop", "wh1", "am1", "rsum", "usq", "sl_neg", "sl_over", "sum_int"],
+    )
+    _canonicalize_traced_graph_nodes(cg)
+    assert "c_noop" not in cg.nodes
+    assert cg.outputs[0] == "x"
+    assert cg.nodes["sq"].op_type == "Mul" and len(cg.nodes["sq"].inputs) == 2
+    assert cg.nodes["perm_empty"].op_type == "Transpose" and cg.nodes["perm_empty"].attributes == {}
+    assert cg.nodes["perm_back"].op_type == "Transpose" and cg.nodes["perm_back"].attributes == {
+        "perm": [1, 0]
+    }
+    assert cg.nodes["mul1"].op_type == "Mul" and cg.nodes["sub1"].op_type == "Sub"
+    assert cg.nodes["sum_int"].op_type == "ReduceSum"
+    assert cg.nodes["sum_tup"].op_type == "ReduceSum"
+    assert cg.nodes["rshp"].attributes == {"shape": [6]}
+    assert cg.nodes["usq"].attributes == {"axes": [0]}
+    assert cg.nodes["sl_neg"].attributes == {
+        "starts": [0, 1],
+        "ends": [2, 2],
+        "axes": [0, 1],
+        "steps": [1, 1],
+    }
+    assert cg.nodes["sl_over"].attributes["ends"] == [2, 3]
+
+
+def test_gqa_rmsnorm_rope_lowers_across_all_23_backends() -> None:
+    """Verify traced `RMSNorm + RoPE + GroupedQueryAttention` lowers cleanly across all 23 `BackendRegistry` targets."""
+    all_23_backends: tuple[str, ...] = (
+        "pure_python",
+        "numpy",
+        "jax",
+        "pytorch",
+        "tensorflow",
+        "keras",
+        "mlx",
+        "dask",
+        "numba",
+        "cupy",
+        "sparse",
+        "awkward",
+        "dpnp",
+        "pyarrow_compute",
+        "llvm_cpp",
+        "cuda",
+        "rocm",
+        "metal",
+        "webgpu",
+        "edge_wasm_simd",
+        "edge_webgl",
+        "edge_onnx",
+        "edge_stablehlo",
+    )
+    assert len(all_23_backends) == 23
+
+    class GqaRmsRopeBlock(nn.Module):
+        """Transformer block combining zero-centered `RMSNorm`, buffer-backed `RoPE`, and causal `GroupedQueryAttention`."""
+
+        def __init__(self) -> None:
+            """Initialize `GqaRmsRopeBlock`."""
+            super().__init__()
+            self.norm = nn.RMSNorm(8, eps=1e-6, zero_centered=True)
+            self.rope = nn.RoPE(8, traditional=False, base=10000.0, max_seq_len=16)
+            self.attn = nn.GroupedQueryAttention(
+                dims=8,
+                num_heads=4,
+                num_kv_heads=2,
+                head_dim=2,
+                bias=False,
+                use_qk_norm=True,
+                qk_norm_eps=1e-6,
+                qk_zero_centered_rmsnorm=True,
+                rope_theta=10000.0,
+                max_seq_len=16,
+                is_causal=True,
+            )
+
+        def __call__(self, x: array) -> array:
+            """Run forward pass through `RMSNorm -> RoPE -> Residual GroupedQueryAttention`.
+
+            Args:
+                x: Input activation `array` of shape `(1, 4, 8)`.
+
+            Returns:
+                Output activation `array` of shape `(1, 4, 8)`.
+
+            """
+            h = self.rope(self.norm(x))
+            return x + self.attn(h)
+
+    mx.random.seed(11)
+    blk = GqaRmsRopeBlock()
+    blk.eval()
+    x_in = mx.random.normal((1, 4, 8))
+    bundle_res = trace_and_verify_module(ZERO_MLX_DIALECT_CONTRACT, blk, (x_in._tensor,))
+    assert isinstance(bundle_res, Ok)
+    bundle = bundle_res.value
+    hist = bundle.canonical_op_histogram
+    grounding = audit_graph_grounding(bundle.proven_graph.thaw())
+    assert hist.get("Permute", 0) == 0
+    assert hist.get("Square", 0) == 0
+    assert grounding.hallucination_score == 0.0
+
+    for backend_name in all_23_backends:
+        avail = BackendRegistry.detect_runtime_availability(backend_name)
+        assert avail.registered is True
+        assert avail.codegen_available is True
+        rep_res = lower_and_verify_backend(bundle, backend_name)
+        assert isinstance(rep_res, Ok), f"Backend {backend_name!r} failed: {rep_res}"
+        assert rep_res.value.artifact_byte_length > 0

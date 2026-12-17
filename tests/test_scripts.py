@@ -74,6 +74,42 @@ def _assert_no_build_isolation_uses_no_deps(script_text: str) -> None:
         assert ".[" not in cmd_line
 
 
+def _assert_no_deps_snapshots_installs_prereqs(
+    script_text: str,
+    req_test_text: str,
+) -> None:
+    """Verify `--no-deps` `ml-ecosystem-snapshots` scripts still install `cdd` and `griffe`.
+
+    Installing `ml-ecosystem-snapshots` with `--no-deps` avoids its older `ml-switcheroo-ir`
+    direct-URL pin, but skips all of its `Requires-Dist` entries (`cdd` and `griffe @ git+...@rest`).
+    Those prerequisites must therefore be declared in `requirements-test.txt` and installed via a
+    full dependency-resolving `pip install` pass (never `pip install --no-deps` on `griffe`).
+
+    Args:
+        script_text: Shell or workflow text containing `pip install` commands.
+        req_test_text: Expanded `requirements-test.txt` manifest text.
+
+    """
+    no_deps_snapshot_lines: list[str] = [
+        line.strip()
+        for line in script_text.splitlines()
+        if "ml-ecosystem-snapshots" in line and "--no-deps" in line
+    ]
+    assert len(no_deps_snapshot_lines) >= 1
+    assert (
+        "cdd @ https://github.com/offscale/cdd-python/releases/download/v0.0.99rc46/cdd-0.0.99rc46-py3-none-any.whl"
+        in req_test_text
+    )
+    assert "griffe @ git+https://github.com/SamuelMarks/griffe.git@rest" in req_test_text
+    assert (
+        "grep -vhE '^(#|-r |ml-ecosystem-snapshots|$)' requirements.txt requirements-test.txt requirements-dev.txt | pip install -r /dev/stdin"
+        in script_text
+    )
+    for line in script_text.splitlines():
+        if "pip install" in line and "--no-deps" in line:
+            assert "griffe" not in line
+
+
 def test_check_3rdparty_imports(tmp_path: pathlib.Path) -> None:
     """Test `scripts/check_3rdparty_imports.py` across allowed, stdlib, and forbidden imports.
 
@@ -719,21 +755,26 @@ def test_compiler_completeness_and_matrix_and_badges(tmp_path: pathlib.Path) -> 
         pathlib.Path("README.md").write_text(orig_readme, encoding="utf-8")
 
     runtime_wheels: tuple[str, ...] = (
-        "https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.10/ml_switcheroo_ir-0.0.10-py3-none-any.whl",
-        "https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.5/ml_switcheroo_compiler-0.0.5-py3-none-any.whl",
+        "https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.11/ml_switcheroo_ir-0.0.11-py3-none-any.whl",
+        "https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.6/ml_switcheroo_compiler-0.0.6-py3-none-any.whl",
     )
     snapshots_wheel: str = "https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl"
+    cdd_wheel: str = "https://github.com/offscale/cdd-python/releases/download/v0.0.99rc46/cdd-0.0.99rc46-py3-none-any.whl"
+    griffe_vcs: str = "griffe @ git+https://github.com/SamuelMarks/griffe.git@rest"
     req_runtime_text = _resolve_requirements_chain(pathlib.Path("requirements.txt"))
     for wheel_url in runtime_wheels:
         assert wheel_url in req_runtime_text
     assert "pydantic>=2.0.0" in req_runtime_text
     assert "ml-ecosystem-snapshots" not in req_runtime_text
+    assert "cdd @" not in req_runtime_text
+    assert "griffe @" not in req_runtime_text
     assert "ml_switcheroo-0.0.6" not in req_runtime_text
 
+    req_test_resolved: str = _resolve_requirements_chain(pathlib.Path("requirements-test.txt"))
     for req_file in ("requirements-test.txt", "requirements-dev.txt"):
         resolved_text = _resolve_requirements_chain(pathlib.Path(req_file))
-        for wheel_url in (*runtime_wheels, snapshots_wheel):
-            assert wheel_url in resolved_text
+        for expected_dep in (*runtime_wheels, cdd_wheel, griffe_vcs, snapshots_wheel):
+            assert expected_dep in resolved_text
         assert "ml_switcheroo-0.0.6" not in resolved_text
 
     req_dev_direct = pathlib.Path("requirements-dev.txt").read_text(encoding="utf-8")
@@ -770,6 +811,7 @@ def test_compiler_completeness_and_matrix_and_badges(tmp_path: pathlib.Path) -> 
     assert "pip install --no-deps -r /dev/stdin" in ci_text
     assert "pip install --no-build-isolation --no-deps -e ." in ci_text
     _assert_no_build_isolation_uses_no_deps(ci_text)
+    _assert_no_deps_snapshots_installs_prereqs(ci_text, req_test_resolved)
     assert "startsWith(github.ref, 'refs/tags/v')" in ci_text
     assert "-py3-none-any.whl" in ci_text
     assert "gh release " in ci_text
@@ -780,6 +822,7 @@ def test_compiler_completeness_and_matrix_and_badges(tmp_path: pathlib.Path) -> 
     assert "pip install --no-deps -r /dev/stdin" in setup_text
     assert "pip install --no-build-isolation --no-deps -e ." in setup_text
     _assert_no_build_isolation_uses_no_deps(setup_text)
+    _assert_no_deps_snapshots_installs_prereqs(setup_text, req_test_resolved)
     assert "ml_switcheroo-0.0.6" not in setup_text
 
     with pytest.raises(AssertionError):
@@ -790,6 +833,31 @@ def test_compiler_completeness_and_matrix_and_badges(tmp_path: pathlib.Path) -> 
         )
     with pytest.raises(AssertionError):
         _assert_no_build_isolation_uses_no_deps("pip install -r requirements-dev.txt")
+    with pytest.raises(AssertionError):
+        _assert_no_deps_snapshots_installs_prereqs(
+            "pip install -r requirements-dev.txt",
+            req_test_resolved,
+        )
+    with pytest.raises(AssertionError):
+        _assert_no_deps_snapshots_installs_prereqs(
+            ci_text,
+            "pytest\ngriffe @ git+https://github.com/SamuelMarks/griffe.git@rest\n",
+        )
+    with pytest.raises(AssertionError):
+        _assert_no_deps_snapshots_installs_prereqs(
+            ci_text,
+            f"pytest\ncdd @ {cdd_wheel}\n",
+        )
+    with pytest.raises(AssertionError):
+        _assert_no_deps_snapshots_installs_prereqs(
+            "grep -h '^ml-ecosystem-snapshots' requirements-test.txt | pip install --no-deps -r /dev/stdin",
+            req_test_resolved,
+        )
+    with pytest.raises(AssertionError):
+        _assert_no_deps_snapshots_installs_prereqs(
+            ci_text + '\npip install --no-deps "griffe @ git+https://example.com/griffe.git"\n',
+            req_test_resolved,
+        )
 
 
 def test_check_function_coverage_script(tmp_path: pathlib.Path) -> None:

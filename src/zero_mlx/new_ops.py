@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import io
 import json
 import os
 import pathlib
 import struct
-from typing import IO, Callable, Protocol, Sequence, Union
+from typing import IO, Callable, Iterator, Protocol, Sequence, Union
 import uuid
 import zipfile
 
@@ -39,9 +40,19 @@ from ml_switcheroo_compiler.transforms import (
     dead_code_elimination_pass,
 )
 from ml_switcheroo_compiler.transforms.autodiff import grad_proven, jvp_proven
-from ml_switcheroo_compiler.transforms.autodiff_rules.common import UnconnectedGradients
-from ml_switcheroo_compiler.transforms.autodiff_rules.jvp_registry import register_jvp
-from ml_switcheroo_compiler.transforms.autodiff_rules.vjp_registry import register_vjp
+from ml_switcheroo_compiler.grad.typeclasses import DifferentiableOpDictionary
+from ml_switcheroo_compiler.transforms.autodiff_rules.common import (
+    UnconnectedGradients,
+    _DIFFERENTIABLE_OP_WITNESSES,
+)
+from ml_switcheroo_compiler.transforms.autodiff_rules.jvp_registry import (
+    JVPRuleCallable,
+    _JVP_REGISTRY,
+)
+from ml_switcheroo_compiler.transforms.autodiff_rules.vjp_registry import (
+    VJPRuleCallable,
+    _VJP_REGISTRY,
+)
 from ml_switcheroo_compiler.transforms.passes.vectorization import vectorize_graph
 from ml_switcheroo_compiler.core.errors import AutodiffFault
 from ml_switcheroo_ir import (
@@ -221,344 +232,6 @@ def _extract_int_dims_from_meta(graph: LogicalGraph, node_id: str) -> tuple[int,
     return tuple(out)
 
 
-def _invert_perm(dims: Sequence[int]) -> tuple[int, ...]:
-    """Compute the inverse permutation of `dims`.
-
-    Args:
-        dims: Permutation indices `0 .. n-1`.
-
-    Returns:
-        Inverse permutation tuple `inv` where `inv[dims[i]] == i`.
-
-    """
-    inv = [0] * len(dims)
-    for pos, ax in enumerate(dims):
-        inv[ax] = pos
-    return tuple(inv)
-
-
-@register_vjp("Permute")
-def _permute_vjp_rule(
-    graph: LogicalGraph,
-    node: LogicalNode,
-    cotangent: str,
-) -> tuple[str | UnconnectedGradients, ...]:
-    """Reverse-mode VJP rule for `Permute` applying the exact inverse axis permutation.
-
-    Args:
-        graph: Target reverse-mode `LogicalGraph`.
-        node: Primal `Permute` `LogicalNode`.
-        cotangent: Upstream cotangent node ID.
-
-    Returns:
-        1-tuple containing the inversely permuted cotangent node ID.
-
-    """
-    inp_id = node.inputs[0]
-    inp_node = graph.nodes.get(inp_id)
-    inp_meta = inp_node.shape_metadata if inp_node is not None else None
-    raw_dims = node.attributes.get("dims")
-    if isinstance(raw_dims, (list, tuple)):
-        perm = [int(d) for d in raw_dims if isinstance(d, int)]
-        inv_dims: tuple[int, ...] | None = _invert_perm(perm)
-    else:
-        inv_dims = None
-    out_id = f"perm_vjp_{uuid.uuid4().hex[:6]}"
-    graph.nodes[out_id] = LogicalNode(
-        id=out_id,
-        op_type="Transpose",
-        inputs=[cotangent],
-        attributes={"axes": inv_dims, "perm": inv_dims} if inv_dims is not None else {},
-        shape_metadata=inp_meta,
-    )
-    return (out_id,)
-
-
-@register_jvp("Permute")
-def _permute_jvp_rule(
-    graph: LogicalGraph,
-    node: LogicalNode,
-    tangents: Sequence[str] | str,
-) -> str:
-    """Forward-mode JVP rule for `Permute` applying the primal permutation to the tangent.
-
-    Args:
-        graph: Target forward-mode `LogicalGraph`.
-        node: Primal `Permute` `LogicalNode`.
-        tangents: Incoming tangent node ID(s).
-
-    Returns:
-        Permuted tangent node ID.
-
-    """
-    tan_id = tangents if isinstance(tangents, str) else tangents[0]
-    out_id = f"perm_jvp_{uuid.uuid4().hex[:6]}"
-    graph.nodes[out_id] = LogicalNode(
-        id=out_id,
-        op_type="Permute",
-        inputs=[tan_id],
-        attributes=dict(node.attributes),
-        shape_metadata=node.shape_metadata,
-    )
-    return out_id
-
-
-@register_vjp("Cast")
-def _cast_vjp_rule(
-    graph: LogicalGraph,
-    node: LogicalNode,
-    cotangent: str,
-) -> tuple[str | UnconnectedGradients, ...]:
-    """Reverse-mode VJP rule for `Cast` passing floating cotangents back to the primal dtype.
-
-    Args:
-        graph: Target reverse-mode `LogicalGraph`.
-        node: Primal `Cast` `LogicalNode`.
-        cotangent: Upstream cotangent node ID.
-
-    Returns:
-        1-tuple containing the cotangent node ID.
-
-    """
-    _ = (graph, node)
-    return (cotangent,)
-
-
-@register_jvp("Cast")
-def _cast_jvp_rule(
-    graph: LogicalGraph,
-    node: LogicalNode,
-    tangents: Sequence[str] | str,
-) -> str:
-    """Forward-mode JVP rule for `Cast`.
-
-    Args:
-        graph: Target forward-mode `LogicalGraph`.
-        node: Primal `Cast` `LogicalNode`.
-        tangents: Incoming tangent node ID(s).
-
-    Returns:
-        Cast tangent node ID.
-
-    """
-    tan_id = tangents if isinstance(tangents, str) else tangents[0]
-    out_id = f"cast_jvp_{uuid.uuid4().hex[:6]}"
-    graph.nodes[out_id] = LogicalNode(
-        id=out_id,
-        op_type="Cast",
-        inputs=[tan_id],
-        attributes=dict(node.attributes),
-        shape_metadata=node.shape_metadata,
-    )
-    return out_id
-
-
-def _reduce_broadcast_grad(
-    graph: LogicalGraph,
-    grad_id: str,
-    grad_shape: tuple[int, ...],
-    target_shape: tuple[int, ...],
-) -> str:
-    """Sum `grad_id` over broadcasted leading or size-1 batch axes to match `target_shape`.
-
-    Args:
-        graph: Target reverse-mode `LogicalGraph`.
-        grad_id: Candidate gradient node ID.
-        grad_shape: Current concrete shape of `grad_id`.
-        target_shape: Desired primal tensor shape.
-
-    Returns:
-        Node ID whose shape matches `target_shape`.
-
-    """
-    if not grad_shape or not target_shape or grad_shape == target_shape:
-        return grad_id
-    extra_rank = len(grad_shape) - len(target_shape)
-    red_axes: list[int] = list(range(max(0, extra_rank)))
-    for idx, t_dim in enumerate(target_shape):
-        g_pos = extra_rank + idx
-        if g_pos >= 0 and t_dim == 1 and grad_shape[g_pos] > 1:
-            red_axes.append(g_pos)
-    cur_id = grad_id
-    if red_axes:
-        sum_id = f"mm_rsum_{uuid.uuid4().hex[:6]}"
-        post_sum = tuple(d for i, d in enumerate(grad_shape) if i not in set(red_axes))
-        graph.nodes[sum_id] = LogicalNode(
-            id=sum_id,
-            op_type="Sum",
-            inputs=[cur_id],
-            attributes={"axis": tuple(red_axes), "keepdims": False},
-            shape_metadata=post_sum,
-        )
-        cur_id = sum_id
-        if post_sum == target_shape:
-            return cur_id
-    rsh_id = f"mm_rsh_{uuid.uuid4().hex[:6]}"
-    graph.nodes[rsh_id] = LogicalNode(
-        id=rsh_id,
-        op_type="Reshape",
-        inputs=[cur_id],
-        attributes={"shape": target_shape},
-        shape_metadata=target_shape,
-    )
-    return rsh_id
-
-
-@register_vjp("Matmul")
-@register_vjp("MatMul")
-def _matmul_vjp_rule(
-    graph: LogicalGraph,
-    node: LogicalNode,
-    cotangent: str,
-) -> tuple[str | UnconnectedGradients, ...]:
-    """Reverse-mode VJP rule for 1D, 2D, and batched N-D `Matmul` / `MatMul`.
-
-    Args:
-        graph: Target reverse-mode `LogicalGraph`.
-        node: Primal `Matmul` or `MatMul` `LogicalNode`.
-        cotangent: Upstream cotangent node ID.
-
-    Returns:
-        2-tuple `(d_lhs_id, d_rhs_id)` of analytical matrix-multiplication cotangent node IDs.
-
-    """
-    lhs_id, rhs_id = node.inputs[0], node.inputs[1]
-    lhs_shape = _extract_int_dims_from_meta(graph, lhs_id)
-    rhs_shape = _extract_int_dims_from_meta(graph, rhs_id)
-    out_shape = (
-        tuple(int(d) for d in node.shape_metadata if isinstance(d, int) and not isinstance(d, bool))
-        if node.shape_metadata is not None
-        else ()
-    )
-    if len(lhs_shape) == 1 and len(rhs_shape) == 1:
-        dl_1d = f"mm_dl1_{uuid.uuid4().hex[:6]}"
-        dr_1d = f"mm_dr1_{uuid.uuid4().hex[:6]}"
-        graph.nodes[dl_1d] = LogicalNode(
-            id=dl_1d, op_type="Mul", inputs=[cotangent, rhs_id], shape_metadata=lhs_shape
-        )
-        graph.nodes[dr_1d] = LogicalNode(
-            id=dr_1d, op_type="Mul", inputs=[cotangent, lhs_id], shape_metadata=rhs_shape
-        )
-        return (dl_1d, dr_1d)
-
-    work_lhs_id = lhs_id
-    work_lhs_shape = lhs_shape
-    work_rhs_id = rhs_id
-    work_rhs_shape = rhs_shape
-    work_cot_id = cotangent
-    work_out_shape = out_shape
-
-    if len(lhs_shape) == 1:
-        work_lhs_id = f"mm_lexp_{uuid.uuid4().hex[:6]}"
-        work_lhs_shape = (1, lhs_shape[0])
-        graph.nodes[work_lhs_id] = LogicalNode(
-            id=work_lhs_id,
-            op_type="ExpandDims",
-            inputs=[lhs_id],
-            attributes={"axis": 0},
-            shape_metadata=work_lhs_shape,
-        )
-        work_cot_id = f"mm_cexp_{uuid.uuid4().hex[:6]}"
-        work_out_shape = (*out_shape[:-1], 1, out_shape[-1]) if out_shape else (1, rhs_shape[-1])
-        graph.nodes[work_cot_id] = LogicalNode(
-            id=work_cot_id,
-            op_type="ExpandDims",
-            inputs=[cotangent],
-            attributes={"axis": max(0, len(work_out_shape) - 2)},
-            shape_metadata=work_out_shape,
-        )
-    elif len(rhs_shape) == 1:
-        work_rhs_id = f"mm_rexp_{uuid.uuid4().hex[:6]}"
-        work_rhs_shape = (rhs_shape[0], 1)
-        graph.nodes[work_rhs_id] = LogicalNode(
-            id=work_rhs_id,
-            op_type="ExpandDims",
-            inputs=[rhs_id],
-            attributes={"axis": 1},
-            shape_metadata=work_rhs_shape,
-        )
-        work_cot_id = f"mm_cexp_{uuid.uuid4().hex[:6]}"
-        work_out_shape = (*out_shape, 1)
-        graph.nodes[work_cot_id] = LogicalNode(
-            id=work_cot_id,
-            op_type="ExpandDims",
-            inputs=[cotangent],
-            attributes={"axis": len(out_shape)},
-            shape_metadata=work_out_shape,
-        )
-
-    r_rank = len(work_rhs_shape)
-    perm_r = (*range(r_rank - 2), r_rank - 1, r_rank - 2)
-    rhs_t_shape = tuple(work_rhs_shape[p] for p in perm_r)
-    rhs_t_id = f"mm_rt_{uuid.uuid4().hex[:6]}"
-    graph.nodes[rhs_t_id] = LogicalNode(
-        id=rhs_t_id,
-        op_type="Transpose",
-        inputs=[work_rhs_id],
-        attributes={"axes": perm_r, "perm": perm_r},
-        shape_metadata=rhs_t_shape,
-    )
-    raw_dl_shape = (*work_out_shape[:-1], work_lhs_shape[-1]) if work_out_shape else work_lhs_shape
-    raw_dl_id = f"mm_dl_{uuid.uuid4().hex[:6]}"
-    graph.nodes[raw_dl_id] = LogicalNode(
-        id=raw_dl_id,
-        op_type="MatMul",
-        inputs=[work_cot_id, rhs_t_id],
-        shape_metadata=raw_dl_shape,
-    )
-    if len(lhs_shape) == 1 and len(raw_dl_shape) >= 2:
-        sq_dl_shape = (*raw_dl_shape[:-2], raw_dl_shape[-1])
-        sq_dl_id = f"mm_dlsq_{uuid.uuid4().hex[:6]}"
-        graph.nodes[sq_dl_id] = LogicalNode(
-            id=sq_dl_id,
-            op_type="Reshape",
-            inputs=[raw_dl_id],
-            attributes={"shape": sq_dl_shape},
-            shape_metadata=sq_dl_shape,
-        )
-        raw_dl_id = sq_dl_id
-        raw_dl_shape = sq_dl_shape
-    d_lhs = _reduce_broadcast_grad(graph, raw_dl_id, raw_dl_shape, lhs_shape)
-
-    l_rank = len(work_lhs_shape)
-    perm_l = (*range(l_rank - 2), l_rank - 1, l_rank - 2)
-    lhs_t_shape = tuple(work_lhs_shape[p] for p in perm_l)
-    lhs_t_id = f"mm_lt_{uuid.uuid4().hex[:6]}"
-    graph.nodes[lhs_t_id] = LogicalNode(
-        id=lhs_t_id,
-        op_type="Transpose",
-        inputs=[work_lhs_id],
-        attributes={"axes": perm_l, "perm": perm_l},
-        shape_metadata=lhs_t_shape,
-    )
-    raw_dr_shape = (
-        (*work_out_shape[:-2], work_lhs_shape[-1], work_rhs_shape[-1])
-        if len(work_out_shape) >= 2
-        else work_rhs_shape
-    )
-    raw_dr_id = f"mm_dr_{uuid.uuid4().hex[:6]}"
-    graph.nodes[raw_dr_id] = LogicalNode(
-        id=raw_dr_id,
-        op_type="MatMul",
-        inputs=[lhs_t_id, work_cot_id],
-        shape_metadata=raw_dr_shape,
-    )
-    if len(rhs_shape) == 1 and len(raw_dr_shape) >= 2:
-        sq_dr_shape = raw_dr_shape[:-1]
-        sq_dr_id = f"mm_drsq_{uuid.uuid4().hex[:6]}"
-        graph.nodes[sq_dr_id] = LogicalNode(
-            id=sq_dr_id,
-            op_type="Reshape",
-            inputs=[raw_dr_id],
-            attributes={"shape": sq_dr_shape},
-            shape_metadata=sq_dr_shape,
-        )
-        raw_dr_id = sq_dr_id
-        raw_dr_shape = sq_dr_shape
-    d_rhs = _reduce_broadcast_grad(graph, raw_dr_id, raw_dr_shape, rhs_shape)
-    return (d_lhs, d_rhs)
-
-
 _ = get_active_backend()
 
 
@@ -684,33 +357,62 @@ def _normalize_eager_reduce_axis(
     return norm_ax, keepdims
 
 
+def _is_eager_reduce_axis_arg(val: BackendArg) -> bool:
+    """Return True when `val` is a valid non-boolean integer or sequence of integer reduction axes.
+
+    Args:
+        val: Candidate positional argument passed to `Max` or `Min`.
+
+    Returns:
+        `True` if `val` encodes reduction axis indices, `False` otherwise.
+
+    """
+    if isinstance(val, int) and not isinstance(val, bool):
+        return True
+    if isinstance(val, (list, tuple)):
+        return all(isinstance(item, int) and not isinstance(item, bool) for item in val)
+    return False
+
+
 @numpy_eager_registry.register("Max")
 @numpy_eager_registry.register("ReduceMax")
 def _eager_max_reduce(
     np_mod: BackendModuleProtocol | BackendArg,
     x: BackendArg,
-    axis: int | Sequence[int] | None = None,
+    second: BackendArg = None,
     *args: BackendArg,
     **kwargs: BackendArg,
 ) -> BackendArg:
-    """Execute `Max` / `ReduceMax` converting list `axis` attributes to tuples.
+    """Execute variadic ONNX elementwise `Max(x, y, ...)` or unary `ReduceMax` / `Max` reduction.
 
     Args:
         np_mod: Active backend array module.
-        x: Input backend array.
-        axis: Optional positional reduction axis or sequence of axes.
-        *args: Unused extra positional arguments.
+        x: Primary input backend array.
+        second: Second tensor operand (for binary/variadic `Max`) or optional reduction axis.
+        *args: Additional tensor operands for variadic ONNX `Max`.
         **kwargs: Keyword attributes (`axis`, `axes`, `keepdims`).
 
     Returns:
-        Reduced maximum backend array.
+        Elementwise maximum or reduced maximum backend array.
 
     """
-    _ = args
-    norm_ax, keepdims = _normalize_eager_reduce_axis(axis, kwargs)
-    res: BackendArg = adapt_backend_module(np_mod).require_symbol("max")(
-        x, axis=norm_ax, keepdims=keepdims
+    mod = adapt_backend_module(np_mod)
+    if second is not None and (
+        isinstance(second, ShapeProtocol)
+        or bool(args)
+        or not _is_eager_reduce_axis_arg(second)
+        or not isinstance(x, ShapeProtocol)
+    ):
+        elem_max = mod.require_symbol("maximum")
+        acc: BackendArg = elem_max(x, second)
+        for extra in args:
+            acc = elem_max(acc, extra)
+        return acc
+    axis_arg: int | Sequence[int] | None = (
+        second if isinstance(second, (int, list, tuple)) and not isinstance(second, bool) else None
     )
+    norm_ax, keepdims = _normalize_eager_reduce_axis(axis_arg, kwargs)
+    res: BackendArg = mod.require_symbol("max")(x, axis=norm_ax, keepdims=keepdims)
     return res
 
 
@@ -719,28 +421,40 @@ def _eager_max_reduce(
 def _eager_min_reduce(
     np_mod: BackendModuleProtocol | BackendArg,
     x: BackendArg,
-    axis: int | Sequence[int] | None = None,
+    second: BackendArg = None,
     *args: BackendArg,
     **kwargs: BackendArg,
 ) -> BackendArg:
-    """Execute `Min` / `ReduceMin` converting list `axis` attributes to tuples.
+    """Execute variadic ONNX elementwise `Min(x, y, ...)` or unary `ReduceMin` / `Min` reduction.
 
     Args:
         np_mod: Active backend array module.
-        x: Input backend array.
-        axis: Optional positional reduction axis or sequence of axes.
-        *args: Unused extra positional arguments.
+        x: Primary input backend array.
+        second: Second tensor operand (for binary/variadic `Min`) or optional reduction axis.
+        *args: Additional tensor operands for variadic ONNX `Min`.
         **kwargs: Keyword attributes (`axis`, `axes`, `keepdims`).
 
     Returns:
-        Reduced minimum backend array.
+        Elementwise minimum or reduced minimum backend array.
 
     """
-    _ = args
-    norm_ax, keepdims = _normalize_eager_reduce_axis(axis, kwargs)
-    res: BackendArg = adapt_backend_module(np_mod).require_symbol("min")(
-        x, axis=norm_ax, keepdims=keepdims
+    mod = adapt_backend_module(np_mod)
+    if second is not None and (
+        isinstance(second, ShapeProtocol)
+        or bool(args)
+        or not _is_eager_reduce_axis_arg(second)
+        or not isinstance(x, ShapeProtocol)
+    ):
+        elem_min = mod.require_symbol("minimum")
+        acc: BackendArg = elem_min(x, second)
+        for extra in args:
+            acc = elem_min(acc, extra)
+        return acc
+    axis_arg: int | Sequence[int] | None = (
+        second if isinstance(second, (int, list, tuple)) and not isinstance(second, bool) else None
     )
+    norm_ax, keepdims = _normalize_eager_reduce_axis(axis_arg, kwargs)
+    res: BackendArg = mod.require_symbol("min")(x, axis=norm_ax, keepdims=keepdims)
     return res
 
 
@@ -814,6 +528,15 @@ def _eager_scatter_elements(
     norm_ax = ax if ax >= 0 else out_rank + ax
     reduction = str(kwargs.get("reduction", "none")).lower()
     add_op = adapt_backend_module(mod.require_symbol("add"))
+    expected_take_shp = (*out_shp[:norm_ax], *idx_shp, *out_shp[norm_ax + 1 :])
+    if (
+        reduction == "add"
+        and len(upd_shp) > len(expected_take_shp)
+        and upd_shp[len(upd_shp) - len(expected_take_shp) :] == expected_take_shp
+    ):
+        lead_axes = tuple(range(len(upd_shp) - len(expected_take_shp)))
+        upd_arr = mod.require_symbol("sum")(upd_arr, axis=lead_axes)
+        upd_shp = upd_arr.shape if isinstance(upd_arr, ShapeProtocol) else ()
     if len(upd_shp) == out_rank + idx_rank - 1:
         slc = (
             *(slice(None) for _ in range(norm_ax)),
@@ -834,318 +557,17 @@ def _eager_scatter_elements(
     return out_arr
 
 
-@register_vjp("Add")
-def _add_vjp_rule(
-    graph: LogicalGraph,
-    node: LogicalNode,
-    cotangent: str,
-) -> tuple[str | UnconnectedGradients, ...]:
-    """Broadcast-reducing reverse-mode VJP rule for `Add`.
-
-    Args:
-        graph: Target reverse-mode `LogicalGraph`.
-        node: Primal `Add` `LogicalNode`.
-        cotangent: Upstream cotangent node ID.
-
-    Returns:
-        2-tuple `(d_lhs, d_rhs)` reduced over any broadcasted dimensions.
-
-    """
-    out_shape = (
-        tuple(int(d) for d in node.shape_metadata if isinstance(d, int) and not isinstance(d, bool))
-        if node.shape_metadata is not None
-        else ()
-    )
-    lhs_shape = _extract_int_dims_from_meta(graph, node.inputs[0])
-    rhs_shape = _extract_int_dims_from_meta(graph, node.inputs[1])
-    return (
-        _reduce_broadcast_grad(graph, cotangent, out_shape, lhs_shape),
-        _reduce_broadcast_grad(graph, cotangent, out_shape, rhs_shape),
-    )
-
-
-@register_vjp("Sub")
-@register_vjp("Subtract")
-def _sub_vjp_rule(
-    graph: LogicalGraph,
-    node: LogicalNode,
-    cotangent: str,
-) -> tuple[str | UnconnectedGradients, ...]:
-    """Broadcast-reducing reverse-mode VJP rule for `Sub` / `Subtract`.
-
-    Args:
-        graph: Target reverse-mode `LogicalGraph`.
-        node: Primal `Sub` or `Subtract` `LogicalNode`.
-        cotangent: Upstream cotangent node ID.
-
-    Returns:
-        2-tuple `(d_lhs, d_rhs)` reduced over any broadcasted dimensions.
-
-    """
-    out_shape = (
-        tuple(int(d) for d in node.shape_metadata if isinstance(d, int) and not isinstance(d, bool))
-        if node.shape_metadata is not None
-        else ()
-    )
-    lhs_shape = _extract_int_dims_from_meta(graph, node.inputs[0])
-    rhs_shape = _extract_int_dims_from_meta(graph, node.inputs[1])
-    neg_id = f"sub_neg_{uuid.uuid4().hex[:6]}"
-    graph.nodes[neg_id] = LogicalNode(
-        id=neg_id,
-        op_type="Neg",
-        inputs=[cotangent],
-        shape_metadata=out_shape or None,
-    )
-    return (
-        _reduce_broadcast_grad(graph, cotangent, out_shape, lhs_shape),
-        _reduce_broadcast_grad(graph, neg_id, out_shape, rhs_shape),
-    )
-
-
-@register_vjp("Mul")
-@register_vjp("Multiply")
-def _mul_vjp_rule(
-    graph: LogicalGraph,
-    node: LogicalNode,
-    cotangent: str,
-) -> tuple[str | UnconnectedGradients, ...]:
-    """Broadcast-reducing reverse-mode VJP rule for `Mul` / `Multiply`.
-
-    Args:
-        graph: Target reverse-mode `LogicalGraph`.
-        node: Primal `Mul` or `Multiply` `LogicalNode`.
-        cotangent: Upstream cotangent node ID.
-
-    Returns:
-        2-tuple `(d_lhs, d_rhs)` reduced over any broadcasted dimensions.
-
-    """
-    out_shape = (
-        tuple(int(d) for d in node.shape_metadata if isinstance(d, int) and not isinstance(d, bool))
-        if node.shape_metadata is not None
-        else ()
-    )
-    lhs_id, rhs_id = node.inputs[0], node.inputs[1]
-    lhs_shape = _extract_int_dims_from_meta(graph, lhs_id)
-    rhs_shape = _extract_int_dims_from_meta(graph, rhs_id)
-    dl_raw = f"mul_dl_{uuid.uuid4().hex[:6]}"
-    dr_raw = f"mul_dr_{uuid.uuid4().hex[:6]}"
-    graph.nodes[dl_raw] = LogicalNode(
-        id=dl_raw, op_type="Mul", inputs=[cotangent, rhs_id], shape_metadata=out_shape or None
-    )
-    graph.nodes[dr_raw] = LogicalNode(
-        id=dr_raw, op_type="Mul", inputs=[cotangent, lhs_id], shape_metadata=out_shape or None
-    )
-    return (
-        _reduce_broadcast_grad(graph, dl_raw, out_shape, lhs_shape),
-        _reduce_broadcast_grad(graph, dr_raw, out_shape, rhs_shape),
-    )
-
-
-@register_vjp("Div")
-@register_vjp("Divide")
-@register_vjp("TrueDivide")
-def _div_vjp_rule(
-    graph: LogicalGraph,
-    node: LogicalNode,
-    cotangent: str,
-) -> tuple[str | UnconnectedGradients, ...]:
-    """Broadcast-reducing reverse-mode VJP rule for `Div` / `Divide` / `TrueDivide`.
-
-    Args:
-        graph: Target reverse-mode `LogicalGraph`.
-        node: Primal division `LogicalNode`.
-        cotangent: Upstream cotangent node ID.
-
-    Returns:
-        2-tuple `(d_lhs, d_rhs)` reduced over any broadcasted dimensions.
-
-    """
-    out_shape = (
-        tuple(int(d) for d in node.shape_metadata if isinstance(d, int) and not isinstance(d, bool))
-        if node.shape_metadata is not None
-        else ()
-    )
-    lhs_id, rhs_id = node.inputs[0], node.inputs[1]
-    lhs_shape = _extract_int_dims_from_meta(graph, lhs_id)
-    rhs_shape = _extract_int_dims_from_meta(graph, rhs_id)
-    dl_raw = f"div_dl_{uuid.uuid4().hex[:6]}"
-    rhs_sq = f"div_rsq_{uuid.uuid4().hex[:6]}"
-    num_id = f"div_num_{uuid.uuid4().hex[:6]}"
-    neg_num = f"div_neg_{uuid.uuid4().hex[:6]}"
-    dr_raw = f"div_dr_{uuid.uuid4().hex[:6]}"
-    graph.nodes[dl_raw] = LogicalNode(
-        id=dl_raw, op_type="Div", inputs=[cotangent, rhs_id], shape_metadata=out_shape or None
-    )
-    graph.nodes[rhs_sq] = LogicalNode(
-        id=rhs_sq, op_type="Mul", inputs=[rhs_id, rhs_id], shape_metadata=rhs_shape or None
-    )
-    graph.nodes[num_id] = LogicalNode(
-        id=num_id, op_type="Mul", inputs=[cotangent, lhs_id], shape_metadata=out_shape or None
-    )
-    graph.nodes[neg_num] = LogicalNode(
-        id=neg_num, op_type="Neg", inputs=[num_id], shape_metadata=out_shape or None
-    )
-    graph.nodes[dr_raw] = LogicalNode(
-        id=dr_raw, op_type="Div", inputs=[neg_num, rhs_sq], shape_metadata=out_shape or None
-    )
-    return (
-        _reduce_broadcast_grad(graph, dl_raw, out_shape, lhs_shape),
-        _reduce_broadcast_grad(graph, dr_raw, out_shape, rhs_shape),
-    )
-
-
-@register_vjp("Where")
-def _where_vjp_rule(
-    graph: LogicalGraph,
-    node: LogicalNode,
-    cotangent: str,
-) -> tuple[str | UnconnectedGradients, ...]:
-    """Reverse-mode VJP rule for 3-input `Where(condition, x, y)`.
-
-    Args:
-        graph: Target reverse-mode `LogicalGraph`.
-        node: Primal `Where` `LogicalNode`.
-        cotangent: Upstream cotangent node ID.
-
-    Returns:
-        3-tuple `(ZERO, d_x, d_y)` of analytical cotangents.
-
-    """
-    out_shape = (
-        tuple(int(d) for d in node.shape_metadata if isinstance(d, int) and not isinstance(d, bool))
-        if node.shape_metadata is not None
-        else ()
-    )
-    cond_id, x_id, y_id = node.inputs[0], node.inputs[1], node.inputs[2]
-    x_shape = _extract_int_dims_from_meta(graph, x_id)
-    y_shape = _extract_int_dims_from_meta(graph, y_id)
-    zero_id = f"wh_z_{uuid.uuid4().hex[:6]}"
-    dx_raw = f"wh_dx_{uuid.uuid4().hex[:6]}"
-    dy_raw = f"wh_dy_{uuid.uuid4().hex[:6]}"
-    graph.nodes[zero_id] = LogicalNode(
-        id=zero_id, op_type="ZerosLike", inputs=[cotangent], shape_metadata=out_shape or None
-    )
-    graph.nodes[dx_raw] = LogicalNode(
-        id=dx_raw,
-        op_type="Where",
-        inputs=[cond_id, cotangent, zero_id],
-        shape_metadata=out_shape or None,
-    )
-    graph.nodes[dy_raw] = LogicalNode(
-        id=dy_raw,
-        op_type="Where",
-        inputs=[cond_id, zero_id, cotangent],
-        shape_metadata=out_shape or None,
-    )
-    return (
-        UnconnectedGradients.ZERO,
-        _reduce_broadcast_grad(graph, dx_raw, out_shape, x_shape),
-        _reduce_broadcast_grad(graph, dy_raw, out_shape, y_shape),
-    )
-
-
-@register_vjp("Rsqrt")
-def _rsqrt_vjp_rule(
-    graph: LogicalGraph,
-    node: LogicalNode,
-    cotangent: str,
-) -> tuple[str | UnconnectedGradients, ...]:
-    """Exact reverse-mode VJP rule for `Rsqrt` (`-0.5 * out^3 * cotangent`).
-
-    Args:
-        graph: Target reverse-mode `LogicalGraph`.
-        node: Primal `Rsqrt` `LogicalNode`.
-        cotangent: Upstream cotangent node ID.
-
-    Returns:
-        1-tuple containing the analytical `Rsqrt` cotangent node ID.
-
-    """
-    meta = node.shape_metadata
-    c_id = f"rsq_c_{uuid.uuid4().hex[:6]}"
-    sq_id = f"rsq_2_{uuid.uuid4().hex[:6]}"
-    cu_id = f"rsq_3_{uuid.uuid4().hex[:6]}"
-    sc_id = f"rsq_s_{uuid.uuid4().hex[:6]}"
-    out_id = f"rsq_g_{uuid.uuid4().hex[:6]}"
-    graph.nodes[c_id] = LogicalNode(
-        id=c_id, op_type="Constant", inputs=[], attributes={"value": -0.5}, shape_metadata=()
-    )
-    graph.nodes[sq_id] = LogicalNode(
-        id=sq_id, op_type="Mul", inputs=[node.id, node.id], shape_metadata=meta
-    )
-    graph.nodes[cu_id] = LogicalNode(
-        id=cu_id, op_type="Mul", inputs=[sq_id, node.id], shape_metadata=meta
-    )
-    graph.nodes[sc_id] = LogicalNode(
-        id=sc_id, op_type="Mul", inputs=[c_id, cu_id], shape_metadata=meta
-    )
-    graph.nodes[out_id] = LogicalNode(
-        id=out_id, op_type="Mul", inputs=[cotangent, sc_id], shape_metadata=meta
-    )
-    return (out_id,)
-
-
-@register_vjp("Erf")
-def _erf_vjp_rule(
-    graph: LogicalGraph,
-    node: LogicalNode,
-    cotangent: str,
-) -> tuple[str | UnconnectedGradients, ...]:
-    """Exact reverse-mode VJP rule for `Erf` (`(2 / sqrt(pi)) * exp(-x^2) * cotangent`).
-
-    Args:
-        graph: Target reverse-mode `LogicalGraph`.
-        node: Primal `Erf` `LogicalNode`.
-        cotangent: Upstream cotangent node ID.
-
-    Returns:
-        1-tuple containing the analytical `Erf` cotangent node ID.
-
-    """
-    inp_id = node.inputs[0]
-    meta = node.shape_metadata
-    c_id = f"erf_c_{uuid.uuid4().hex[:6]}"
-    sq_id = f"erf_sq_{uuid.uuid4().hex[:6]}"
-    neg_id = f"erf_ng_{uuid.uuid4().hex[:6]}"
-    exp_id = f"erf_ex_{uuid.uuid4().hex[:6]}"
-    drv_id = f"erf_dv_{uuid.uuid4().hex[:6]}"
-    out_id = f"erf_g_{uuid.uuid4().hex[:6]}"
-    graph.nodes[c_id] = LogicalNode(
-        id=c_id,
-        op_type="Constant",
-        inputs=[],
-        attributes={"value": 1.1283791670955126},
-        shape_metadata=(),
-    )
-    graph.nodes[sq_id] = LogicalNode(
-        id=sq_id, op_type="Mul", inputs=[inp_id, inp_id], shape_metadata=meta
-    )
-    graph.nodes[neg_id] = LogicalNode(id=neg_id, op_type="Neg", inputs=[sq_id], shape_metadata=meta)
-    graph.nodes[exp_id] = LogicalNode(
-        id=exp_id, op_type="Exp", inputs=[neg_id], shape_metadata=meta
-    )
-    graph.nodes[drv_id] = LogicalNode(
-        id=drv_id, op_type="Mul", inputs=[c_id, exp_id], shape_metadata=meta
-    )
-    graph.nodes[out_id] = LogicalNode(
-        id=out_id, op_type="Mul", inputs=[cotangent, drv_id], shape_metadata=meta
-    )
-    return (out_id,)
-
-
-@register_vjp("Sum")
-@register_vjp("ReduceSum")
 def _sum_vjp_rule(
     graph: LogicalGraph,
     node: LogicalNode,
     cotangent: str,
+    /,
 ) -> tuple[str | UnconnectedGradients, ...]:
-    """Exact reverse-mode VJP rule for `Sum` / `ReduceSum` expanding and broadcasting `cotangent` to `inp_shape`.
+    """Exact reverse-mode VJP rule for MLX `Sum` expanding and broadcasting `cotangent` to `inp_shape`.
 
     Args:
         graph: Target reverse-mode `LogicalGraph`.
-        node: Primal `Sum` or `ReduceSum` `LogicalNode`.
+        node: Primal `Sum` `LogicalNode`.
         cotangent: Upstream cotangent node ID.
 
     Returns:
@@ -1197,18 +619,17 @@ def _sum_vjp_rule(
     return (out_id,)
 
 
-@register_vjp("Max")
-@register_vjp("Min")
 def _reduce_extrema_vjp_rule(
     graph: LogicalGraph,
     node: LogicalNode,
     cotangent: str,
+    /,
 ) -> tuple[str | UnconnectedGradients, ...]:
-    """Reverse-mode VJP rule for unary `Max` / `Min` reductions distributing cotangents across ties.
+    """Reverse-mode VJP rule for unary `ReduceMax` / `ReduceMin` reductions distributing cotangents across ties.
 
     Args:
         graph: Target reverse-mode `LogicalGraph`.
-        node: Primal `Max` or `Min` `LogicalNode`.
+        node: Primal `ReduceMax` or `ReduceMin` `LogicalNode`.
         cotangent: Upstream cotangent node ID.
 
     Returns:
@@ -1218,7 +639,7 @@ def _reduce_extrema_vjp_rule(
     inp_id = node.inputs[0]
     inp_shape = _extract_int_dims_from_meta(graph, inp_id)
     keepdims = bool(node.attributes.get("keepdims", False))
-    raw_ax = node.attributes.get("axis")
+    raw_ax = node.attributes.get("axis", node.attributes.get("axes"))
     norm_axes: list[int]
     if raw_ax is None:
         norm_axes = list(range(len(inp_shape)))
@@ -1235,7 +656,7 @@ def _reduce_extrema_vjp_rule(
     kept_shape = tuple(1 if i in set(norm_axes) else d for i, d in enumerate(inp_shape))
     out_exp = node.id
     cot_exp = cotangent
-    if not keepdims and inp_shape:
+    if not keepdims and inp_shape and len(set(norm_axes)) < len(inp_shape):
         out_exp = f"ext_oe_{uuid.uuid4().hex[:6]}"
         cot_exp = f"ext_ce_{uuid.uuid4().hex[:6]}"
         graph.nodes[out_exp] = LogicalNode(
@@ -1283,45 +704,11 @@ def _reduce_extrema_vjp_rule(
     return (out_id,)
 
 
-@register_vjp("Reshape")
-def _reshape_vjp_rule(
-    graph: LogicalGraph,
-    node: LogicalNode,
-    cotangent: str,
-) -> tuple[str | UnconnectedGradients, ...]:
-    """Reverse-mode VJP rule for `Reshape` restoring `cotangent` to the primal input shape.
-
-    Args:
-        graph: Target reverse-mode `LogicalGraph`.
-        node: Primal `Reshape` `LogicalNode`.
-        cotangent: Upstream cotangent node ID.
-
-    Returns:
-        1-tuple containing the reshaped cotangent node ID.
-
-    """
-    inp_shape = _extract_int_dims_from_meta(graph, node.inputs[0])
-    out_id = f"rsh_vjp_{uuid.uuid4().hex[:6]}"
-    graph.nodes[out_id] = LogicalNode(
-        id=out_id,
-        op_type="Reshape",
-        inputs=[cotangent],
-        attributes={"shape": inp_shape},
-        shape_metadata=inp_shape,
-    )
-    return (out_id,)
-
-
-@register_vjp("BitwiseAnd")
-@register_vjp("BitwiseOr")
-@register_vjp("BitwiseXor")
-@register_vjp("FloorDivide")
-@register_vjp("LeftShift")
-@register_vjp("RightShift")
 def _discrete_zero_vjp_rule(
     graph: LogicalGraph,
     node: LogicalNode,
     cotangent: str,
+    /,
 ) -> tuple[str | UnconnectedGradients, ...]:
     """Zero reverse-mode VJP rule for discrete piecewise-constant integer/bitwise operations.
 
@@ -1338,78 +725,133 @@ def _discrete_zero_vjp_rule(
     return tuple(UnconnectedGradients.ZERO for _ in node.inputs)
 
 
-@register_vjp("Concatenate")
-@register_vjp("Concat")
-def _concat_vjp_rule(
+def _linear_unary_jvp_rule(
     graph: LogicalGraph,
     node: LogicalNode,
-    cotangent: str,
-) -> tuple[str | UnconnectedGradients, ...]:
-    """Reverse-mode VJP rule for N-ary `Concatenate` / `Concat` slicing `cotangent` along `axis`.
+    tangents: Sequence[str] | str,
+    /,
+) -> str:
+    """Forward-mode JVP rule for linear unary layout/type ops (`Permute`, `Transpose`, `Cast`).
 
     Args:
-        graph: Target reverse-mode `LogicalGraph`.
-        node: Primal `Concatenate` or `Concat` `LogicalNode`.
-        cotangent: Upstream cotangent node ID.
+        graph: Target forward-mode `LogicalGraph`.
+        node: Primal `Permute`, `Transpose`, or `Cast` `LogicalNode`.
+        tangents: Incoming tangent node ID or 1-element sequence.
 
     Returns:
-        Tuple of sliced cotangent node IDs matching each input's shape along `axis`.
+        Output tangent node ID carrying the same linear operator and attributes.
 
     """
-    raw_ax = node.attributes.get("axis", 0)
-    ax_val = int(raw_ax) if isinstance(raw_ax, int) and not isinstance(raw_ax, bool) else 0
-    grads: list[str | UnconnectedGradients] = []
-    offset = 0
-    for inp_id in node.inputs:
-        inp_shape = _extract_int_dims_from_meta(graph, inp_id)
-        norm_ax = ax_val if ax_val >= 0 else len(inp_shape) + ax_val
-        seg_len = inp_shape[norm_ax]
-        sl_id = f"cat_vjp_{uuid.uuid4().hex[:6]}"
-        graph.nodes[sl_id] = LogicalNode(
-            id=sl_id,
-            op_type="Slice",
-            inputs=[cotangent],
-            attributes={
-                "starts": [offset],
-                "ends": [offset + seg_len],
-                "axes": [norm_ax],
-                "steps": [1],
-            },
-            shape_metadata=inp_shape,
-        )
-        grads.append(sl_id)
-        offset += seg_len
-    return tuple(grads)
+    t0 = (
+        str(tangents[0])
+        if isinstance(tangents, Sequence) and not isinstance(tangents, str)
+        else str(tangents)
+    )
+    out_id = f"jvp_lin_{uuid.uuid4().hex[:6]}"
+    graph.nodes[out_id] = LogicalNode(
+        id=out_id,
+        op_type=node.op_type,
+        inputs=[t0],
+        attributes=dict(node.attributes),
+        shape_metadata=node.shape_metadata,
+    )
+    return out_id
 
 
-@register_jvp("Concatenate")
-@register_jvp("Concat")
 def _concat_jvp_rule(
     graph: LogicalGraph,
     node: LogicalNode,
     tangents: Sequence[str] | str,
+    /,
 ) -> str:
-    """Forward-mode JVP rule for N-ary `Concatenate` / `Concat`.
+    """Forward-mode JVP rule for `Concat` / `Concatenate` concatenating input tangents along `axis`.
 
     Args:
         graph: Target forward-mode `LogicalGraph`.
-        node: Primal `Concatenate` or `Concat` `LogicalNode`.
-        tangents: Incoming tangent node IDs for each concatenated input.
+        node: Primal `Concat` or `Concatenate` `LogicalNode`.
+        tangents: Sequence of incoming tangent node IDs.
 
     Returns:
-        Concatenated tangent node ID.
+        Concatenated output tangent node ID.
 
     """
-    tan_list = [tangents] if isinstance(tangents, str) else list(tangents)
-    out_id = f"cat_jvp_{uuid.uuid4().hex[:6]}"
+    tan_list = (
+        [str(t) for t in tangents]
+        if isinstance(tangents, Sequence) and not isinstance(tangents, str)
+        else [str(tangents)]
+    )
+    out_id = f"jvp_cat_{uuid.uuid4().hex[:6]}"
     graph.nodes[out_id] = LogicalNode(
         id=out_id,
-        op_type="Concatenate",
+        op_type=node.op_type,
         inputs=tan_list,
         attributes=dict(node.attributes),
         shape_metadata=node.shape_metadata,
     )
     return out_id
+
+
+_MLX_CUSTOM_VJPS: dict[str, VJPRuleCallable] = {
+    "Sum": _sum_vjp_rule,
+    "ReduceMax": _reduce_extrema_vjp_rule,
+    "ReduceMin": _reduce_extrema_vjp_rule,
+    "BitwiseAnd": _discrete_zero_vjp_rule,
+    "BitwiseOr": _discrete_zero_vjp_rule,
+    "BitwiseXor": _discrete_zero_vjp_rule,
+    "FloorDivide": _discrete_zero_vjp_rule,
+    "LeftShift": _discrete_zero_vjp_rule,
+    "RightShift": _discrete_zero_vjp_rule,
+}
+
+_MLX_CUSTOM_JVPS: dict[str, JVPRuleCallable] = {
+    "Permute": _linear_unary_jvp_rule,
+    "Transpose": _linear_unary_jvp_rule,
+    "Cast": _linear_unary_jvp_rule,
+    "Concat": _concat_jvp_rule,
+    "Concatenate": _concat_jvp_rule,
+}
+
+
+@contextlib.contextmanager
+def _mlx_autodiff_scope() -> Iterator[None]:
+    """Temporarily install `_MLX_CUSTOM_VJPS` and `_MLX_CUSTOM_JVPS` during `zero_mlx` autodiff.
+
+    Yields:
+        Execution scope where MLX-specific custom VJPs/JVPs are active and restored cleanly upon exit.
+
+    """
+    all_keys = tuple({*_MLX_CUSTOM_VJPS, *_MLX_CUSTOM_JVPS})
+    saved_vjps: dict[str, VJPRuleCallable | None] = {
+        op_key: _VJP_REGISTRY.get(op_key) for op_key in _MLX_CUSTOM_VJPS
+    }
+    saved_jvps: dict[str, JVPRuleCallable | None] = {
+        op_key: _JVP_REGISTRY.get(op_key) for op_key in _MLX_CUSTOM_JVPS
+    }
+    saved_witnesses: dict[str, DifferentiableOpDictionary | None] = {
+        op_key: _DIFFERENTIABLE_OP_WITNESSES.get(op_key) for op_key in all_keys
+    }
+    for op_key, vjp_fn in _MLX_CUSTOM_VJPS.items():
+        _VJP_REGISTRY[op_key] = vjp_fn
+    for op_key, jvp_fn in _MLX_CUSTOM_JVPS.items():
+        _JVP_REGISTRY[op_key] = jvp_fn
+    try:
+        yield
+    finally:
+        for op_key, prev_rule in saved_vjps.items():
+            if prev_rule is None:
+                _VJP_REGISTRY.pop(op_key, None)
+            else:
+                _VJP_REGISTRY[op_key] = prev_rule
+        for op_key, prev_jvp in saved_jvps.items():
+            if prev_jvp is None:
+                _JVP_REGISTRY.pop(op_key, None)
+            else:
+                _JVP_REGISTRY[op_key] = prev_jvp
+        for op_key, prev_witness in saved_witnesses.items():
+            if prev_witness is None:
+                _DIFFERENTIABLE_OP_WITNESSES.pop(op_key, None)
+            else:
+                _DIFFERENTIABLE_OP_WITNESSES[op_key] = prev_witness
 
 
 def eval(*args: PyTree) -> None:
@@ -1811,7 +1253,8 @@ def _reverse_ad_scalar(
             sym_loss = objective(full_sym)
             loss_id = _ensure_outer_node_id(sym_loss, child_sess.graph, "loss")
             child_sess.graph.outputs = [loss_id]
-        proven_ad = _unwrap_proven_ad(grad_proven(child_sess.graph, wrt_ids, loss_id))
+        with _mlx_autodiff_scope():
+            proven_ad = _unwrap_proven_ad(grad_proven(child_sess.graph, wrt_ids, loss_id))
         id_map = dict(zip(wrt_ids, outer_primal_ids, strict=False))
         diff_grads = _inline_proven_ad_graph(
             proven_ad,
@@ -1852,8 +1295,9 @@ def _reverse_ad_scalar(
         argnums_opt: int | tuple[int, ...] = (
             tuple(range(len(diff_primals))) if len(diff_primals) > 1 else 0
         )
-        c_vng = cgrad.value_and_grad(_compiler_obj, cgrad.GradOptions(argnums=argnums_opt))
-        raw_val, raw_grads = _narrow_vng_pair(c_vng(*(p._tensor for p in diff_primals)))
+        with _mlx_autodiff_scope():
+            c_vng = cgrad.value_and_grad(_compiler_obj, cgrad.GradOptions(argnums=argnums_opt))
+            raw_val, raw_grads = _narrow_vng_pair(c_vng(*(p._tensor for p in diff_primals)))
         primal_val = _primal_leaf_to_array(raw_val, val_dt_box[0], "value_and_grad")
         diff_grads = _primal_seq_to_arrays(raw_grads, diff_primals, "value_and_grad")
 
@@ -2076,9 +1520,10 @@ def vjp(
                 cot_ids.append(cid)
                 _ = _register_symbolic_input(child_sess.graph, cid, c_arr)
             child_sess.graph.outputs = list(out_ids)
-        proven_vjp = _unwrap_proven_ad(
-            grad_proven(child_sess.graph, p_ids, out_ids, cotangent_id=cot_ids)
-        )
+        with _mlx_autodiff_scope():
+            proven_vjp = _unwrap_proven_ad(
+                grad_proven(child_sess.graph, p_ids, out_ids, cotangent_id=cot_ids)
+            )
         id_map = {
             **dict(zip(p_ids, outer_p_ids, strict=False)),
             **dict(zip(cot_ids, outer_c_ids, strict=False)),
@@ -2112,13 +1557,14 @@ def vjp(
             return res_list[0]._tensor
         return tuple(r._tensor for r in res_list)
 
-    raw_outs, vjp_pullback = cgrad.vjp(_compiler_vjp_fn, *(p._tensor for p in arr_primals))
-    cot_arg: PrimalTree = (
-        arr_cotangents[0]._tensor
-        if len(arr_cotangents) == 1
-        else tuple(c._tensor for c in arr_cotangents)
-    )
-    raw_grads = vjp_pullback(cot_arg)
+    with _mlx_autodiff_scope():
+        raw_outs, vjp_pullback = cgrad.vjp(_compiler_vjp_fn, *(p._tensor for p in arr_primals))
+        cot_arg: PrimalTree = (
+            arr_cotangents[0]._tensor
+            if len(arr_cotangents) == 1
+            else tuple(c._tensor for c in arr_cotangents)
+        )
+        raw_grads = vjp_pullback(cot_arg)
     outs = _primal_seq_to_arrays(raw_outs, out_templates, "vjp_out")
     vjp_grads = _primal_seq_to_arrays(raw_grads, arr_primals, "vjp_grad")
     return outs, vjp_grads
@@ -2196,7 +1642,8 @@ def jvp(
                 for j, s_out in enumerate(sym_outs)
             ]
             child_sess.graph.outputs = list(out_ids)
-        proven_jvp = _unwrap_proven_ad(jvp_proven(child_sess.graph, p_ids, t_ids, out_ids))
+        with _mlx_autodiff_scope():
+            proven_jvp = _unwrap_proven_ad(jvp_proven(child_sess.graph, p_ids, t_ids, out_ids))
         id_map = {
             **dict(zip(p_ids, outer_p_ids, strict=False)),
             **dict(zip(t_ids, outer_t_ids, strict=False)),
@@ -2230,11 +1677,12 @@ def jvp(
             return res_list[0]._tensor
         return tuple(r._tensor for r in res_list)
 
-    raw_outs, raw_tans = cgrad.jvp(
-        _compiler_jvp_fn,
-        [p._tensor for p in arr_primals],
-        [t._tensor for t in arr_tangents],
-    )
+    with _mlx_autodiff_scope():
+        raw_outs, raw_tans = cgrad.jvp(
+            _compiler_jvp_fn,
+            [p._tensor for p in arr_primals],
+            [t._tensor for t in arr_tangents],
+        )
     outs = _primal_seq_to_arrays(raw_outs, out_templates, "jvp_out")
     jvps = _primal_seq_to_arrays(raw_tans, out_templates, "jvp_tan")
     return outs, jvps

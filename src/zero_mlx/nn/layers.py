@@ -95,6 +95,7 @@ from zero_mlx.nn.positional_encoding import ALiBi, RoPE, SinusoidalPositionalEnc
 from zero_mlx.nn.quantized import quantize
 from zero_mlx.nn.recurrent import GRU, LSTM, RNN
 from zero_mlx.nn.transformer import (
+    GroupedQueryAttention,
     MultiHeadAttention,
     Transformer,
     TransformerDecoder,
@@ -130,6 +131,7 @@ __all__ = [
     "GLU",
     "GRU",
     "GroupNorm",
+    "GroupedQueryAttention",
     "HardShrink",
     "HardTanh",
     "Hardswish",

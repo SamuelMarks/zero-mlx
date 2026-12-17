@@ -142,6 +142,7 @@ import zero_mlx.nn.recurrent as recurrent
 from zero_mlx.nn.recurrent import GRU, LSTM, RNN
 import zero_mlx.nn.transformer as transformer
 from zero_mlx.nn.transformer import (
+    GroupedQueryAttention,
     MultiHeadAttention,
     Transformer,
     TransformerDecoder,
@@ -179,6 +180,7 @@ __all__ = [
     "GLU",
     "GRU",
     "GroupNorm",
+    "GroupedQueryAttention",
     "HardShrink",
     "HardTanh",
     "Hardswish",

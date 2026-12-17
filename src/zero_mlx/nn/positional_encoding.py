@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
+from ml_switcheroo_compiler.core.config import ConfigContext
+
+from zero_mlx._narrow import SymbolicDim
 from zero_mlx._types import ArrayInput
 from zero_mlx.array import array
 from zero_mlx.dtypes import float32
@@ -91,6 +95,10 @@ class ALiBi(Module):
 class RoPE(Module):
     """Rotary Positional Encoding (`RoPE`) layer."""
 
+    if TYPE_CHECKING:
+        _cos_cache: array | None
+        _sin_cache: array | None
+
     def __init__(
         self,
         dims: int,
@@ -99,6 +107,7 @@ class RoPE(Module):
         scale: float = 1.0,
         freqs: array | None = None,
         partial_rotary_factor: float | None = None,
+        max_seq_len: int = 2048,
     ) -> None:
         """Initialize `RoPE`.
 
@@ -109,6 +118,7 @@ class RoPE(Module):
             scale: Position scaling factor.
             freqs: Optional explicit wavelength array of shape `(rot_dims // 2,)` overriding `base`.
             partial_rotary_factor: Optional fraction in `(0, 1]` of `dims` to rotate.
+            max_seq_len: Precomputed cosine/sine buffer length along sequence axis.
 
         Raises:
             ValueError: If `partial_rotary_factor` is not in `(0, 1]`.
@@ -125,6 +135,39 @@ class RoPE(Module):
         self.scale: float = scale
         self._freqs: array | None = freqs
         self.partial_rotary_factor: float | None = partial_rotary_factor
+        self.max_seq_len: int = max_seq_len
+
+        raw_rot_dims: int = (
+            int(dims * partial_rotary_factor) if partial_rotary_factor is not None else dims
+        )
+        half: int = raw_rot_dims // 2
+        rot_dims: int = half * 2
+        if rot_dims == 0 or max_seq_len <= 0:
+            self._register_buffer("_cos_cache", None)
+            self._register_buffer("_sin_cache", None)
+        else:
+            with ConfigContext(eager_mode=True):
+                if freqs is not None:
+                    raw_f = freqs.astype(float32).reshape(-1).tolist()
+                    f_items = raw_f if isinstance(raw_f, list) else [raw_f]
+                    inv_freqs: list[float] = [
+                        1.0 / float(v.real)
+                        for v in f_items[:half]
+                        if isinstance(v, (int, float, complex, bool))
+                    ]
+                else:
+                    inv_freqs = [
+                        math.exp(float(2 * idx) * (-math.log(base) / float(rot_dims)))
+                        for idx in range(half)
+                    ]
+                cos_rows: list[list[float]] = []
+                sin_rows: list[list[float]] = []
+                for pos in range(max_seq_len):
+                    scaled_pos = float(pos) * scale
+                    cos_rows.append([math.cos(scaled_pos * w) for w in inv_freqs])
+                    sin_rows.append([math.sin(scaled_pos * w) for w in inv_freqs])
+                self._register_buffer("_cos_cache", array(cos_rows, dtype=float32))
+                self._register_buffer("_sin_cache", array(sin_rows, dtype=float32))
 
     def __call__(self, x: array, offset: int | ArrayInput = 0) -> array:
         """Apply Rotary Positional Encoding to `x`.
@@ -147,39 +190,59 @@ class RoPE(Module):
         if rot_dims == 0:
             return x
         seq_len = x.shape[-2]
-        base_pos = mx.arange(0, seq_len, dtype=float32)
-        if isinstance(offset, int) and not isinstance(offset, bool):
-            position = (base_pos + float(offset)) * self.scale
+        cos_buf = self._cos_cache
+        sin_buf = self._sin_cache
+        if (
+            isinstance(offset, int)
+            and not isinstance(offset, bool)
+            and not isinstance(seq_len, SymbolicDim)
+            and offset >= 0
+            and offset + int(seq_len) <= self.max_seq_len
+            and isinstance(cos_buf, array)
+            and isinstance(sin_buf, array)
+        ):
+            cos_pe = cos_buf[offset : offset + int(seq_len)]
+            sin_pe = sin_buf[offset : offset + int(seq_len)]
         else:
-            off_arr = (offset if isinstance(offset, array) else array(offset)).astype(float32)
-            if off_arr.ndim > 0:
-                extra_axes = x.ndim - 1 - off_arr.ndim
-                if extra_axes > 0:
-                    off_arr = off_arr.reshape((*off_arr.shape, *(1 for _ in range(extra_axes))))
-            position = (base_pos + off_arr) * self.scale
-        if self._freqs is not None:
-            div_term = (1.0 / self._freqs.astype(float32).reshape(-1))[:half]
-        else:
-            div_term = mx.exp(
-                mx.arange(0, rot_dims, 2, dtype=float32) * (-math.log(self.base) / float(rot_dims))
-            )
-        pe = mx.expand_dims(position, axis=-1) * div_term
-
-        sin_pe = mx.sin(pe)
-        cos_pe = mx.cos(pe)
+            base_pos = mx.arange(0, seq_len, dtype=float32)
+            if isinstance(offset, int) and not isinstance(offset, bool):
+                position = (base_pos + float(offset)) * self.scale
+            else:
+                off_arr = (offset if isinstance(offset, array) else array(offset)).astype(float32)
+                if off_arr.ndim > 0:
+                    extra_axes = x.ndim - 1 - off_arr.ndim
+                    if extra_axes > 0:
+                        off_arr = off_arr.reshape((*off_arr.shape, *(1 for _ in range(extra_axes))))
+                position = (base_pos + off_arr) * self.scale
+            if self._freqs is not None:
+                div_term = (1.0 / self._freqs.astype(float32).reshape(-1))[:half]
+            else:
+                div_term = mx.exp(
+                    mx.arange(0, rot_dims, 2, dtype=float32)
+                    * (-math.log(self.base) / float(rot_dims))
+                )
+            pe = mx.expand_dims(position, axis=-1) * div_term
+            sin_pe = mx.sin(pe)
+            cos_pe = mx.cos(pe)
 
         x_rot = x[..., :rot_dims] if rot_dims < x.shape[-1] else x
         x_pass = x[..., rot_dims:] if rot_dims < x.shape[-1] else None
+        target_half_rank = x_rot.ndim
+        if target_half_rank > cos_pe.ndim:
+            lead_ones = tuple(1 for _ in range(target_half_rank - cos_pe.ndim))
+            cos_pe = mx.reshape(cos_pe, (*lead_ones, *cos_pe.shape))
+            sin_pe = mx.reshape(sin_pe, (*lead_ones, *sin_pe.shape))
 
         if self.traditional:
-            x_r = x_rot[..., 0::2]
-            x_i = x_rot[..., 1::2]
-            out_r = mx.subtract(mx.multiply(x_r, cos_pe), mx.multiply(x_i, sin_pe))
-            out_i = mx.add(mx.multiply(x_r, sin_pe), mx.multiply(x_i, cos_pe))
-            out = mx.concatenate(
-                [mx.expand_dims(out_r, axis=-1), mx.expand_dims(out_i, axis=-1)], axis=-1
-            )
-            out = mx.reshape(out, x_rot.shape)
+            pair_view_shape = (*x_rot.shape[:-1], half, 2)
+            x_pairs = mx.reshape(x_rot, pair_view_shape)
+            x_r = x_pairs[..., 0:1]
+            x_i = x_pairs[..., 1:2]
+            cos_p = mx.reshape(cos_pe, (*cos_pe.shape, 1))
+            sin_p = mx.reshape(sin_pe, (*sin_pe.shape, 1))
+            out_r = mx.subtract(mx.multiply(x_r, cos_p), mx.multiply(x_i, sin_p))
+            out_i = mx.add(mx.multiply(x_r, sin_p), mx.multiply(x_i, cos_p))
+            out = mx.reshape(mx.concatenate([out_r, out_i], axis=-1), x_rot.shape)
         else:
             x1 = x_rot[..., :half]
             x2 = x_rot[..., half:]
@@ -187,9 +250,10 @@ class RoPE(Module):
             out_2 = mx.add(mx.multiply(x1, sin_pe), mx.multiply(x2, cos_pe))
             out = mx.concatenate([out_1, out_2], axis=-1)
 
+        out_typed = out if out.dtype == x.dtype else out.astype(x.dtype)
         if x_pass is not None:
-            return mx.concatenate([out, x_pass], axis=-1)
-        return out.astype(x.dtype)
+            return mx.concatenate([out_typed, x_pass], axis=-1)
+        return out_typed
 
 
 class SinusoidalPositionalEncoding(Module):

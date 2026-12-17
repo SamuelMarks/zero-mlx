@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import copy
-from typing import Mapping, Sequence
+import math
+from typing import Mapping, Sequence, TypeVar
 
 from ml_switcheroo_compiler import (
     CheckedIso,
     CompilerDomainError,
+    ConvKernelLayout,
     DialectEqualityWitnesses,
     DialectLawSamples,
     FrontendDialectContract,
     FrontendLiftFault,
+    FrozenTensorArchive,
     FunctionalizedModule,
     InvariantViolationFault,
     RNGDisciplineWitness,
@@ -21,13 +24,23 @@ from ml_switcheroo_compiler import (
     Tensor,
     verify_frontend_dialect_laws,
 )
-from ml_switcheroo_compiler.contracts.frontend_dialect import TensorTree
+from ml_switcheroo_compiler.contracts.frontend_dialect import TensorTree, permute_4d_conv_kernel
+from ml_switcheroo_compiler.core.config import ConfigContext
 from ml_switcheroo_compiler.core.device import Device as CompilerDevice
 from ml_switcheroo_compiler.core.device import DeviceType as CompilerDeviceType
 from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
 from ml_switcheroo_compiler.core.tensor import TensorConfig
+import ml_switcheroo_compiler.ops.shape.api as sf
 from ml_switcheroo_compiler.tracing import ProxyTensor, global_tracing_state
-from ml_switcheroo_ir import DType as IrDType, LogicalGraph, OpName
+from ml_switcheroo_compiler.verification import build_float_tensor
+from ml_switcheroo_ir import (
+    AttributeValue,
+    DType as IrDType,
+    LogicalEdge,
+    LogicalGraph,
+    LogicalNode,
+    OpName,
+)
 from ml_switcheroo_ir.typeclasses import (
     Codec,
     CodecError,
@@ -58,9 +71,12 @@ from zero_mlx.dtypes import (
 )
 from zero_mlx.mlx_random import key as prng_key
 from zero_mlx.mlx_random import split as prng_split
-from zero_mlx.nn.base import CallableModuleProtocol, Module
+from zero_mlx.nn.base import CallableModuleProtocol, Module, ModuleAttrValue, _is_param_container
 from zero_mlx.nn.normalization import _allow_traced_buffer_mutation
 import zero_mlx.ops as mx_ops
+from zero_mlx.utils import tree_flatten, tree_merge
+
+_ModT = TypeVar("_ModT", bound=Module)
 
 
 def _dtype_compare(lhs: DType, rhs: DType) -> Ordering:
@@ -412,8 +428,75 @@ def _wrap_traced_input_tensor(t: Tensor) -> array:
     return array(t, dtype=mlx_dt)
 
 
+_ONNX_DTYPE_CODES: dict[str, int] = {
+    "float32": 1,
+    "uint8": 2,
+    "int8": 3,
+    "uint16": 4,
+    "int16": 5,
+    "int32": 6,
+    "int64": 7,
+    "bool": 9,
+    "bool_": 9,
+    "float16": 10,
+    "float64": 11,
+    "uint32": 12,
+    "uint64": 13,
+    "complex64": 14,
+    "complex128": 15,
+    "bfloat16": 16,
+}
+
+
+def _resolve_node_alias(ref: str, alias_map: Mapping[str, str]) -> str:
+    """Resolve an SSA node reference `ref` transitively through `alias_map`.
+
+    Args:
+        ref: Raw input or output node reference (optionally suffixed with `:port`).
+        alias_map: Mapping from elided node IDs to their replacement SSA references.
+
+    Returns:
+        Canonical surviving SSA node reference.
+
+    """
+    parts = ref.split(":", 1)
+    base = parts[0]
+    suffix = f":{parts[1]}" if len(parts) == 2 else ""
+    cur = base
+    while cur in alias_map:
+        mapped = alias_map[cur]
+        if ":" in mapped:
+            return mapped
+        cur = mapped
+    return f"{cur}{suffix}"
+
+
+def _infer_constant_onnx_dtype_code(val: AttributeValue) -> int | None:
+    """Infer an ONNX `TensorProto.DataType` integer code from a `Constant` node's `value` attribute.
+
+    Args:
+        val: Scalar or nested list `AttributeValue` on a `Constant` node.
+
+    Returns:
+        ONNX integer dtype code (`9` for bool, `6` for int32, `1` for float32), or `None` if empty.
+
+    """
+    cur: AttributeValue = val
+    while isinstance(cur, (list, tuple)):
+        if not cur:
+            return None
+        cur = cur[0]
+    if isinstance(cur, bool):
+        return 9
+    if isinstance(cur, int):
+        return 6
+    if isinstance(cur, float):
+        return 1
+    return None
+
+
 def _canonicalize_traced_graph_nodes(graph: LogicalGraph) -> None:
-    """Canonicalize compiler-emitted `LogicalNode` op names and attributes to grounded IR schema spellings.
+    """Canonicalize compiler-emitted `LogicalNode` op names, domains, and attributes to ONNX IR spellings.
 
     Args:
         graph: Active traced `LogicalGraph` whose nodes are normalized in-place before verification.
@@ -421,6 +504,8 @@ def _canonicalize_traced_graph_nodes(graph: LogicalGraph) -> None:
     """
     op_renames: dict[str, str] = {
         "Matmul": "MatMul",
+        "Multiply": "Mul",
+        "Subtract": "Sub",
         "TrueDivide": "Div",
         "Divide": "Div",
         "Negative": "Neg",
@@ -428,24 +513,8 @@ def _canonicalize_traced_graph_nodes(graph: LogicalGraph) -> None:
         "Take": "Gather",
         "ExpandDims": "Unsqueeze",
         "Concatenate": "Concat",
-    }
-    onnx_dtype_codes: dict[str, int] = {
-        "float32": 1,
-        "uint8": 2,
-        "int8": 3,
-        "uint16": 4,
-        "int16": 5,
-        "int32": 6,
-        "int64": 7,
-        "bool": 9,
-        "bool_": 9,
-        "float16": 10,
-        "float64": 11,
-        "uint32": 12,
-        "uint64": 13,
-        "complex64": 14,
-        "complex128": 15,
-        "bfloat16": 16,
+        "Maximum": "Max",
+        "Minimum": "Min",
     }
     unary_reductions: dict[str, str] = {
         "Sum": "ReduceSum",
@@ -454,11 +523,54 @@ def _canonicalize_traced_graph_nodes(graph: LogicalGraph) -> None:
         "Min": "ReduceMin",
         "Prod": "ReduceProd",
     }
-    for node in graph.nodes.values():
-        if node.op_type in op_renames:
+
+    inferred_dtypes: dict[str, int] = {}
+    inferred_shapes: dict[str, tuple[int, ...]] = {}
+    for inp_id, spec in graph.input_specs.items():
+        dt_key = spec.dtype.value.lower().split(".")[-1]
+        if dt_key in _ONNX_DTYPE_CODES:
+            inferred_dtypes[inp_id] = _ONNX_DTYPE_CODES[dt_key]
+        if all(isinstance(d, int) and not isinstance(d, bool) for d in spec.shape):
+            inferred_shapes[inp_id] = tuple(
+                int(d) for d in spec.shape if isinstance(d, int) and not isinstance(d, bool)
+            )
+
+    alias_map: dict[str, str] = {}
+    elided_cast_ids: list[str] = []
+    edges_dirty: bool = False
+
+    for node in list(graph.nodes.values()):
+        if alias_map and node.inputs:
+            node.inputs = [_resolve_node_alias(inp, alias_map) for inp in node.inputs]
+
+        if node.op_type == "Square" and len(node.inputs) == 1:
+            src_in = node.inputs[0]
+            node.op_type = "Mul"
+            node.inputs = [src_in, src_in]
+            node.attributes = {}
+            node.domain = "ai.onnx"
+            edges_dirty = True
+        elif node.op_type in ("Permute", "Transpose"):
+            raw_perm = node.attributes.get(
+                "perm",
+                node.attributes.get("dims", node.attributes.get("axes")),
+            )
+            node.op_type = "Transpose"
+            node.domain = "ai.onnx"
+            if isinstance(raw_perm, (list, tuple)):
+                node.attributes = {
+                    "perm": [
+                        int(d) for d in raw_perm if isinstance(d, int) and not isinstance(d, bool)
+                    ]
+                }
+            else:
+                node.attributes = {}
+        elif node.op_type in op_renames:
             node.op_type = op_renames[node.op_type]
+            node.domain = "ai.onnx"
         elif node.op_type in unary_reductions and len(node.inputs) == 1:
             node.op_type = unary_reductions[node.op_type]
+            node.domain = "ai.onnx"
             node.attributes.pop("dtype", None)
             raw_ax = node.attributes.pop("axis", None)
             if isinstance(raw_ax, int) and not isinstance(raw_ax, bool):
@@ -466,23 +578,290 @@ def _canonicalize_traced_graph_nodes(graph: LogicalGraph) -> None:
             elif isinstance(raw_ax, (list, tuple)):
                 node.attributes["axes"] = list(raw_ax)
             node.attributes["keepdims"] = 1 if bool(node.attributes.get("keepdims", False)) else 0
+        elif node.op_type in (
+            "ReduceSum",
+            "ReduceMean",
+            "ReduceMax",
+            "ReduceMin",
+            "ReduceProd",
+        ):
+            node.domain = "ai.onnx"
 
-        if node.op_type == "Cast" and "to" not in node.attributes:
-            raw_dt = node.attributes.pop("dtype", "float32")
-            dt_str = (
-                raw_dt.value
-                if isinstance(raw_dt, (CompilerDType, IrDType, DType))
-                else str(raw_dt).lower().split(".")[-1]
+        if node.op_type == "Cast":
+            node.domain = "ai.onnx"
+            if "to" not in node.attributes:
+                raw_dt = node.attributes.pop("dtype", "float32")
+                dt_str = (
+                    raw_dt.value
+                    if isinstance(raw_dt, (CompilerDType, IrDType, DType))
+                    else str(raw_dt).lower().split(".")[-1]
+                )
+                node.attributes["to"] = _ONNX_DTYPE_CODES.get(dt_str, 1)
+        elif node.op_type == "Reshape":
+            node.domain = "ai.onnx"
+            if "newshape" in node.attributes:
+                new_shp = node.attributes.pop("newshape")
+                node.attributes["shape"] = new_shp
+        elif node.op_type in ("Squeeze", "Unsqueeze"):
+            node.domain = "ai.onnx"
+            if "axis" in node.attributes:
+                sq_ax = node.attributes.pop("axis")
+                node.attributes["axes"] = (
+                    [sq_ax] if isinstance(sq_ax, int) and not isinstance(sq_ax, bool) else sq_ax
+                )
+        elif node.op_type == "Slice" and node.inputs:
+            node.domain = "ai.onnx"
+            sl_in_shape = inferred_shapes.get(node.inputs[0].split(":", 1)[0])
+            raw_st = node.attributes.get("starts")
+            raw_en = node.attributes.get("ends")
+            raw_ax_sl = node.attributes.get("axes")
+            raw_sp = node.attributes.get("steps")
+            if (
+                sl_in_shape
+                and isinstance(raw_st, (list, tuple))
+                and isinstance(raw_en, (list, tuple))
+                and isinstance(raw_ax_sl, (list, tuple))
+                and len(raw_ax_sl) < len(sl_in_shape)
+            ):
+                rank = len(sl_in_shape)
+                full_st = [0] * rank
+                full_en = [int(d) for d in sl_in_shape]
+                full_sp = [1] * rank
+                for k_i, ax_item in enumerate(raw_ax_sl):
+                    ax_int = (
+                        int(ax_item)
+                        if isinstance(ax_item, int) and not isinstance(ax_item, bool)
+                        else 0
+                    )
+                    norm_a = ax_int if ax_int >= 0 else rank + ax_int
+                    dim_sz = sl_in_shape[norm_a]
+                    st_v = (
+                        int(raw_st[k_i])
+                        if k_i < len(raw_st)
+                        and isinstance(raw_st[k_i], int)
+                        and not isinstance(raw_st[k_i], bool)
+                        else 0
+                    )
+                    en_v = (
+                        int(raw_en[k_i])
+                        if k_i < len(raw_en)
+                        and isinstance(raw_en[k_i], int)
+                        and not isinstance(raw_en[k_i], bool)
+                        else dim_sz
+                    )
+                    sp_v = (
+                        int(raw_sp[k_i])
+                        if isinstance(raw_sp, (list, tuple))
+                        and k_i < len(raw_sp)
+                        and isinstance(raw_sp[k_i], int)
+                        and not isinstance(raw_sp[k_i], bool)
+                        else 1
+                    )
+                    if st_v < 0:
+                        st_v = max(0, dim_sz + st_v)
+                    if en_v < 0:
+                        en_v = max(0, dim_sz + en_v)
+                    if en_v > dim_sz:
+                        en_v = dim_sz
+                    full_st[norm_a] = st_v
+                    full_en[norm_a] = en_v
+                    full_sp[norm_a] = sp_v
+                node.attributes = {
+                    "starts": full_st,
+                    "ends": full_en,
+                    "axes": list(range(rank)),
+                    "steps": full_sp,
+                }
+
+        if node.shape_metadata is not None and all(
+            isinstance(d, int) and not isinstance(d, bool) for d in node.shape_metadata
+        ):
+            inferred_shapes[node.id] = tuple(
+                int(d)
+                for d in node.shape_metadata
+                if isinstance(d, int) and not isinstance(d, bool)
             )
-            node.attributes["to"] = onnx_dtype_codes.get(dt_str, 1)
-        elif node.op_type == "Reshape" and "newshape" in node.attributes:
-            new_shp = node.attributes.pop("newshape")
-            node.attributes["shape"] = new_shp
-        elif node.op_type in ("Squeeze", "Unsqueeze") and "axis" in node.attributes:
-            sq_ax = node.attributes.pop("axis")
-            node.attributes["axes"] = (
-                [sq_ax] if isinstance(sq_ax, int) and not isinstance(sq_ax, bool) else sq_ax
+
+        # Propagate known ONNX dtype codes and elide no-op identity Cast nodes
+        if node.op_type == "Input":
+            raw_in_dt = node.attributes.get("dtype")
+            if isinstance(raw_in_dt, str):
+                dt_k = raw_in_dt.lower().split(".")[-1]
+                if dt_k in _ONNX_DTYPE_CODES:
+                    inferred_dtypes[node.id] = _ONNX_DTYPE_CODES[dt_k]
+        elif node.op_type == "Constant":
+            raw_c_dt = node.attributes.get("dtype")
+            if isinstance(raw_c_dt, str) and raw_c_dt.lower() in _ONNX_DTYPE_CODES:
+                inferred_dtypes[node.id] = _ONNX_DTYPE_CODES[raw_c_dt.lower()]
+            else:
+                val_code = _infer_constant_onnx_dtype_code(node.attributes.get("value"))
+                if val_code is not None:
+                    inferred_dtypes[node.id] = val_code
+        elif node.op_type == "Cast" and len(node.inputs) == 1:
+            to_attr = node.attributes.get("to")
+            to_code: int | None = (
+                to_attr
+                if isinstance(to_attr, int) and not isinstance(to_attr, bool)
+                else _ONNX_DTYPE_CODES.get(str(to_attr).lower())
             )
+            src_base = node.inputs[0].split(":", 1)[0]
+            src_code = inferred_dtypes.get(src_base)
+            if to_code is not None and src_code is not None and to_code == src_code:
+                alias_map[node.id] = node.inputs[0]
+                elided_cast_ids.append(node.id)
+                edges_dirty = True
+                continue
+            if to_code is not None:
+                inferred_dtypes[node.id] = to_code
+        elif node.op_type in (
+            "Equal",
+            "NotEqual",
+            "Less",
+            "LessOrEqual",
+            "Greater",
+            "GreaterOrEqual",
+            "And",
+            "Or",
+            "Xor",
+            "Not",
+            "IsNaN",
+            "IsInf",
+        ):
+            inferred_dtypes[node.id] = 9
+        elif node.op_type == "Where" and len(node.inputs) >= 2:
+            x_base = node.inputs[1].split(":", 1)[0]
+            if x_base in inferred_dtypes:
+                inferred_dtypes[node.id] = inferred_dtypes[x_base]
+        elif node.op_type in ("ArgMax", "ArgMin", "Shape", "NonZero"):
+            inferred_dtypes[node.id] = 7
+        elif node.inputs:
+            in0_base = node.inputs[0].split(":", 1)[0]
+            if in0_base in inferred_dtypes:
+                inferred_dtypes[node.id] = inferred_dtypes[in0_base]
+
+    if elided_cast_ids:
+        for dead_id in elided_cast_ids:
+            graph.nodes.pop(dead_id, None)
+        for surv_node in graph.nodes.values():
+            if surv_node.inputs:
+                surv_node.inputs = [_resolve_node_alias(inp, alias_map) for inp in surv_node.inputs]
+        graph.outputs = [_resolve_node_alias(out_id, alias_map) for out_id in graph.outputs]
+
+    rank_sensitive_ops: frozenset[str] = frozenset(
+        {
+            "Add",
+            "Sub",
+            "Mul",
+            "Div",
+            "Max",
+            "Min",
+            "Pow",
+            "Equal",
+            "NotEqual",
+            "Less",
+            "LessOrEqual",
+            "Greater",
+            "GreaterOrEqual",
+            "Where",
+        }
+    )
+    rank_pad_cache: dict[tuple[str, tuple[int, ...]], str] = {}
+    rebuilt_nodes: dict[str, LogicalNode] = {}
+    pad_idx = 0
+    rank_padded = False
+    for nid, surv_node in graph.nodes.items():
+        target_shape = inferred_shapes.get(nid, ())
+        target_rank = len(target_shape)
+        if surv_node.op_type == "Concat" and target_rank >= 2 and surv_node.inputs:
+            raw_c_ax = surv_node.attributes.get("axis", 0)
+            c_ax = (
+                int(raw_c_ax) if isinstance(raw_c_ax, int) and not isinstance(raw_c_ax, bool) else 0
+            )
+            norm_c_ax = c_ax if c_ax >= 0 else target_rank + c_ax
+            if 0 < norm_c_ax < target_rank and all(
+                len(inferred_shapes.get(inp.split(":", 1)[0], ())) == target_rank
+                for inp in surv_node.inputs
+            ):
+                perm_front = [norm_c_ax, *[idx for idx in range(target_rank) if idx != norm_c_ax]]
+                perm_back = [*range(1, norm_c_ax + 1), 0, *range(norm_c_ax + 1, target_rank)]
+                front_inputs: list[str] = []
+                for inp_ref in surv_node.inputs:
+                    in_s = inferred_shapes[inp_ref.split(":", 1)[0]]
+                    front_in_s = tuple(in_s[p] for p in perm_front)
+                    pad_idx += 1
+                    tr_in_id = f"concat_tr_{pad_idx}"
+                    rebuilt_nodes[tr_in_id] = LogicalNode(
+                        id=tr_in_id,
+                        op_type="Transpose",
+                        domain="ai.onnx",
+                        inputs=[inp_ref],
+                        outputs=[tr_in_id],
+                        attributes={"perm": perm_front},
+                        shape_metadata=front_in_s,
+                    )
+                    inferred_shapes[tr_in_id] = front_in_s
+                    front_inputs.append(tr_in_id)
+                front_out_s = tuple(target_shape[p] for p in perm_front)
+                pad_idx += 1
+                cat0_id = f"concat_ax0_{pad_idx}"
+                rebuilt_nodes[cat0_id] = LogicalNode(
+                    id=cat0_id,
+                    op_type="Concat",
+                    domain="ai.onnx",
+                    inputs=front_inputs,
+                    outputs=[cat0_id],
+                    attributes={"axis": 0},
+                    shape_metadata=front_out_s,
+                )
+                inferred_shapes[cat0_id] = front_out_s
+                surv_node.op_type = "Transpose"
+                surv_node.domain = "ai.onnx"
+                surv_node.inputs = [cat0_id]
+                surv_node.attributes = {"perm": perm_back}
+                rebuilt_nodes[nid] = surv_node
+                rank_padded = True
+                continue
+        if surv_node.op_type in rank_sensitive_ops and target_rank >= 1 and surv_node.inputs:
+            updated_inputs: list[str] = []
+            for inp_ref in surv_node.inputs:
+                base_ref = inp_ref.split(":", 1)[0]
+                in_shape = inferred_shapes.get(base_ref)
+                if in_shape is not None and len(in_shape) < target_rank:
+                    pad_shape = (1,) * (target_rank - len(in_shape)) + in_shape
+                    cache_key = (inp_ref, pad_shape)
+                    cached_pad = rank_pad_cache.get(cache_key)
+                    if cached_pad is None:
+                        pad_idx += 1
+                        cached_pad = f"bcast_pad_{pad_idx}"
+                        rank_pad_cache[cache_key] = cached_pad
+                        rebuilt_nodes[cached_pad] = LogicalNode(
+                            id=cached_pad,
+                            op_type="Reshape",
+                            domain="ai.onnx",
+                            inputs=[inp_ref],
+                            outputs=[cached_pad],
+                            attributes={"shape": list(pad_shape)},
+                            shape_metadata=pad_shape,
+                        )
+                        inferred_shapes[cached_pad] = pad_shape
+                        rank_padded = True
+                    updated_inputs.append(cached_pad)
+                else:
+                    updated_inputs.append(inp_ref)
+            surv_node.inputs = updated_inputs
+        rebuilt_nodes[nid] = surv_node
+
+    if rank_padded:
+        graph.nodes.clear()
+        graph.nodes.update(rebuilt_nodes)
+        edges_dirty = True
+
+    if edges_dirty:
+        graph.edges = [
+            LogicalEdge(source=inp.split(":", 1)[0], target=nid, target_idx=in_idx)
+            for nid, surv_node in graph.nodes.items()
+            for in_idx, inp in enumerate(surv_node.inputs)
+        ]
 
 
 def _extract_non_trainable_list(
@@ -550,6 +929,96 @@ def _extract_non_trainable_pytree(
     return buffers
 
 
+def _extract_container_registered_buffers(container: ModuleAttrValue) -> PyTree:
+    """Recursively extract registered `_buffers` from nested `list`, `tuple`, or `dict` module containers.
+
+    Args:
+        container: Candidate sequence or mapping of `Module` or nested containers.
+
+    Returns:
+        Nested `list` or `dict` of registered buffer `array`s, or empty container when none exist.
+
+    """
+    if isinstance(container, (list, tuple)):
+        out_seq: list[PyTree] = []
+        has_any = False
+        for item in container:
+            if isinstance(item, Module):
+                sub = _extract_registered_buffers(item)
+                if sub:
+                    has_any = True
+                out_seq.append(sub)
+            elif isinstance(item, (list, tuple, dict)) and _is_param_container(item):
+                sub_c = _extract_container_registered_buffers(item)
+                if sub_c:
+                    has_any = True
+                out_seq.append(sub_c)
+            else:
+                out_seq.append({})
+        return out_seq if has_any else []
+
+    if isinstance(container, dict):
+        out_dict: dict[str, PyTree] = {}
+        for k, v in container.items():
+            if isinstance(v, Module):
+                sub_d = _extract_registered_buffers(v)
+                if sub_d:
+                    out_dict[k] = sub_d
+            elif isinstance(v, (list, tuple, dict)) and _is_param_container(v):
+                sub_cd = _extract_container_registered_buffers(v)
+                if sub_cd:
+                    out_dict[k] = sub_cd
+        return out_dict
+    return {}
+
+
+def _extract_registered_buffers(mod: Module) -> dict[str, PyTree]:
+    """Recursively collect private/registered buffer `array`s (`_cos_cache`, `_sin_cache`, `_causal_bias`) from `mod`.
+
+    Args:
+        mod: Target `zero_mlx.nn.Module` instance.
+
+    Returns:
+        Nested dictionary containing registered buffer `array` leaves.
+
+    """
+    buf_keys = mod._get_buffer_set()
+    state = mod._state_dict()
+    out: dict[str, PyTree] = {}
+    for k in sorted(buf_keys):
+        val = state.get(k)
+        if isinstance(val, array):
+            out[k] = val
+    for k, val in state.items():
+        if k.startswith("_") or k == "training":
+            continue
+        if isinstance(val, Module):
+            sub = _extract_registered_buffers(val)
+            if sub:
+                out[k] = sub
+        elif isinstance(val, (list, tuple, dict)) and _is_param_container(val):
+            sub_c = _extract_container_registered_buffers(val)
+            if sub_c:
+                out[k] = sub_c
+    return out
+
+
+def _extract_all_non_trainable_buffers(mod: Module) -> dict[str, PyTree]:
+    """Extract the complete non-trainable buffer `PyTree` (frozen public parameters + registered buffers) of `mod`.
+
+    Args:
+        mod: Target `zero_mlx.nn.Module` instance.
+
+    Returns:
+        Merged nested dictionary of all non-trainable `array` leaves on `mod`.
+
+    """
+    pub_non_train = _extract_non_trainable_pytree(mod.parameters(), mod.trainable_parameters())
+    reg_buffers = _extract_registered_buffers(mod)
+    merged = tree_merge(pub_non_train, reg_buffers)
+    return merged if isinstance(merged, dict) else {}
+
+
 def functionalize_mlx_module(
     mod: Module,
 ) -> Result[CompilerDomainError, FunctionalizedModule[Module]]:
@@ -572,9 +1041,8 @@ def functionalize_mlx_module(
             )
         )
 
-    all_p = mod.parameters()
     train_p = mod.trainable_parameters()
-    non_train_p = _extract_non_trainable_pytree(all_p, train_p)
+    non_train_p = _extract_all_non_trainable_buffers(mod)
 
     trainable_tt: TensorTree = _pytree_to_tensor_tree(train_p)
     buffers_tt: TensorTree = _pytree_to_tensor_tree(non_train_p)
@@ -646,10 +1114,7 @@ def functionalize_mlx_module(
             if isinstance(raw_out, tuple)
             else raw_out._tensor
         )
-        updated_non_train = _extract_non_trainable_pytree(
-            rebuilt_mod.parameters(),
-            rebuilt_mod.trainable_parameters(),
-        )
+        updated_non_train = _extract_all_non_trainable_buffers(rebuilt_mod)
         return Ok((out_tree, _pytree_to_tensor_tree(updated_non_train)))
 
     return Ok(
@@ -660,6 +1125,206 @@ def functionalize_mlx_module(
             reconstruct=_reconstruct,
         )
     )
+
+
+_GQA_PROJ_SEGMENT_ALIASES: dict[str, str] = {
+    "q_proj": "query_proj",
+    "k_proj": "key_proj",
+    "v_proj": "value_proj",
+    "o_proj": "out_proj",
+}
+
+
+def _collect_module_leaf_arrays(mod: Module) -> dict[str, array]:
+    """Collect all dotted parameter and registered-buffer leaf `array`s present on `mod`.
+
+    Args:
+        mod: Target `zero_mlx.nn.Module` instance.
+
+    Returns:
+        Mapping from dotted parameter/buffer path to its current `zero_mlx.array` leaf.
+
+    """
+    combined = tree_merge(mod.parameters(), _extract_registered_buffers(mod))
+    raw_flat = tree_flatten(combined)
+    pairs = raw_flat if isinstance(raw_flat, list) else []
+    return {k: v for k, v in pairs if k and isinstance(v, array)}
+
+
+def _normalize_mlx_param_path(path: str, existing_leaves: Mapping[str, array]) -> str:
+    """Normalize `q_proj`/`k_proj`/`v_proj`/`o_proj` segment aliases in `path` when needed.
+
+    Args:
+        path: Candidate dotted parameter or buffer path.
+        existing_leaves: Known leaf paths on the target `Module`.
+
+    Returns:
+        Resolved path matching `existing_leaves` if an alias applies, else `path`.
+
+    """
+    if path in existing_leaves:
+        return path
+    remapped = ".".join(_GQA_PROJ_SEGMENT_ALIASES.get(seg, seg) for seg in path.split("."))
+    return remapped if remapped in existing_leaves else path
+
+
+def _assign_container_path_leaf(
+    container: ModuleAttrValue,
+    parts: Sequence[str],
+    new_arr: array,
+) -> ModuleAttrValue:
+    """Recursively update a single leaf `array` inside a `Module`, `dict`, `list`, or `tuple`.
+
+    Args:
+        container: Current `Module` or container node along `parts`.
+        parts: Remaining path segments to the target leaf.
+        new_arr: Hydrated `zero_mlx.array` leaf value.
+
+    Returns:
+        Updated container or `Module` storing `new_arr` at `parts`.
+
+    """
+    head = parts[0]
+    rest = parts[1:]
+    if isinstance(container, Module):
+        if not rest:
+            container[head] = new_arr
+        else:
+            container[head] = _assign_container_path_leaf(container.get(head), rest, new_arr)
+        return container
+    if isinstance(container, dict):
+        updated_dict: dict[str, ModuleAttrValue] = dict(container)
+        updated_dict[head] = (
+            new_arr
+            if not rest
+            else _assign_container_path_leaf(updated_dict.get(head), rest, new_arr)
+        )
+        return updated_dict
+    if isinstance(container, (list, tuple)):
+        idx = int(head)
+        items: list[ModuleAttrValue] = list(container)
+        items[idx] = new_arr if not rest else _assign_container_path_leaf(items[idx], rest, new_arr)
+        if isinstance(container, list):
+            container[:] = items
+            return container
+        return tuple(items)
+    return new_arr
+
+
+def hydrate_mlx_module_from_archive(
+    module: _ModT,
+    archive: FrozenTensorArchive,
+    mapping: Mapping[str, str],
+    *,
+    transpose_linear: Sequence[str] = (),
+    permute_conv_hwio_to_ohwi: Sequence[str] = (),
+) -> Result[CompilerDomainError, _ModT]:
+    """Populate nested `zero_mlx.nn.Module` weights and buffers directly from a `FrozenTensorArchive`.
+
+    Args:
+        module: Target `zero_mlx.nn.Module` instance whose parameters/buffers are hydrated.
+        archive: Canonical `FrozenTensorArchive` holding flat `float` payloads.
+        mapping: Mapping from dotted module parameter/buffer paths to archive entry keys
+            (also accepts `{archive_key: module_path}` when unambiguous).
+        transpose_linear: Module paths or archive keys whose 2-D `(in, out)` archive weights
+            should be transposed to MLX `Linear` `(out, in)` layout.
+        permute_conv_hwio_to_ohwi: Module paths or archive keys whose 4-D `HWIO` archive kernels
+            should be permuted via `permute_4d_conv_kernel` into MLX `Conv2d` `OHWI` layout.
+
+    Returns:
+        `Ok(module)` after atomic hydration, or `Err(CompilerDomainError)` on missing keys or shape mismatches.
+
+    """
+    existing_leaves = _collect_module_leaf_arrays(module)
+    archive_dict = archive.to_dict()
+    transpose_set = set(transpose_linear)
+    conv_perm_set = set(permute_conv_hwio_to_ohwi)
+    staged_updates: list[tuple[str, array]] = []
+
+    for raw_k, raw_v in mapping.items():
+        norm_k = _normalize_mlx_param_path(raw_k, existing_leaves)
+        norm_v = _normalize_mlx_param_path(raw_v, existing_leaves)
+        if norm_k in existing_leaves:
+            target_path = norm_k
+            archive_key = raw_v
+        elif norm_v in existing_leaves and raw_k in archive_dict:
+            target_path = norm_v
+            archive_key = raw_k
+        else:
+            return Err(
+                InvariantViolationFault(
+                    subsystem="zero_mlx.hydrate",
+                    invariant="valid_module_parameter_path",
+                    context=f"Module '{type(module).__name__}' has no parameter or buffer '{raw_k}'",
+                )
+            )
+
+        if archive_key not in archive_dict:
+            return Err(
+                InvariantViolationFault(
+                    subsystem="zero_mlx.hydrate",
+                    invariant="archive_key_present",
+                    context=f"Archive missing key '{archive_key}' mapped to '{target_path}'",
+                )
+            )
+
+        target_arr = existing_leaves[target_path]
+        target_shape = tuple(int(d) for d in target_arr.shape)
+        expected_numel = math.prod(target_shape)
+        flat_vals = archive_dict[archive_key]
+        if len(flat_vals) != expected_numel:
+            return Err(
+                ShapeDTypeFault(
+                    node_id=None,
+                    op_type=OpName("hydrate_mlx_module_from_archive"),
+                    expected=f"numel={expected_numel} for shape {list(target_shape)}",
+                    actual=f"numel={len(flat_vals)}",
+                    reason=f"Archive entry '{archive_key}' size mismatch for '{target_path}'",
+                )
+            )
+
+        do_transpose = bool({raw_k, raw_v, target_path, archive_key} & transpose_set)
+        do_conv_perm = bool({raw_k, raw_v, target_path, archive_key} & conv_perm_set)
+        with ConfigContext(eager_mode=True):
+            if do_transpose:
+                if len(target_shape) != 2:
+                    return Err(
+                        ShapeDTypeFault(
+                            node_id=None,
+                            op_type=OpName("hydrate_mlx_module_from_archive"),
+                            expected="2-D linear weight",
+                            actual=f"shape {list(target_shape)}",
+                            reason=f"transpose_linear requires a 2-D parameter at '{target_path}'",
+                        )
+                    )
+                src_2d = build_float_tensor(flat_vals, (target_shape[1], target_shape[0]))
+                built_t = sf.permute(src_2d, dims=(1, 0))
+            elif do_conv_perm:
+                if len(target_shape) != 4:
+                    return Err(
+                        ShapeDTypeFault(
+                            node_id=None,
+                            op_type=OpName("hydrate_mlx_module_from_archive"),
+                            expected="4-D conv kernel",
+                            actual=f"shape {list(target_shape)}",
+                            reason=f"permute_conv_hwio_to_ohwi requires a 4-D parameter at '{target_path}'",
+                        )
+                    )
+                hwio_shape = (target_shape[1], target_shape[2], target_shape[3], target_shape[0])
+                src_4d = build_float_tensor(flat_vals, hwio_shape)
+                built_t = permute_4d_conv_kernel(
+                    src_4d,
+                    ConvKernelLayout.HWIO,
+                    ConvKernelLayout.OHWI,
+                )
+            else:
+                built_t = build_float_tensor(flat_vals, target_shape)
+            staged_updates.append((target_path, array(built_t, dtype=target_arr.dtype)))
+
+    for target_path, hydrated_arr in staged_updates:
+        _ = _assign_container_path_leaf(module, target_path.split("."), hydrated_arr)
+
+    return Ok(module)
 
 
 ZERO_MLX_DIALECT_CONTRACT: FrontendDialectContract[array, DType, Device, Module, array] = (
@@ -776,5 +1441,6 @@ __all__ = [
     "ZERO_MLX_EQUALITY_WITNESSES",
     "build_default_mlx_law_samples",
     "functionalize_mlx_module",
+    "hydrate_mlx_module_from_archive",
     "verify_zero_mlx_dialect_laws",
 ]

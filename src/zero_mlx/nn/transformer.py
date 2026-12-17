@@ -3,22 +3,48 @@
 from __future__ import annotations
 
 import math
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
+from ml_switcheroo_compiler.core.config import ConfigContext
+
+from zero_mlx._narrow import SymbolicDim
 from zero_mlx._types import DTypeLike
 from zero_mlx.array import array
 from zero_mlx.dtypes import float32
+import zero_mlx.fast as mx_fast
 from zero_mlx.nn.activations import relu
 from zero_mlx.nn.base import Module
 from zero_mlx.nn.dropout import Dropout
 from zero_mlx.nn.linear import Linear
-from zero_mlx.nn.normalization import LayerNorm
+from zero_mlx.nn.normalization import LayerNorm, RMSNorm
+from zero_mlx.nn.positional_encoding import RoPE
 from zero_mlx.nn.utils import checkpoint as nn_checkpoint
 import zero_mlx.ops as mx
 
 
+def _build_causal_bias_buffer(max_seq_len: int) -> array:
+    """Build a `(1, 1, max_seq_len, max_seq_len)` float32 additive causal attention bias buffer.
+
+    Args:
+        max_seq_len: Maximum sequence length supported by the precomputed causal mask.
+
+    Returns:
+        Precomputed `float32` `array` with `0.0` on/below diagonal and `-1e9` strictly above diagonal.
+
+    """
+    with ConfigContext(eager_mode=True):
+        rows: list[list[float]] = [
+            [0.0 if col <= row else -1e9 for col in range(max_seq_len)]
+            for row in range(max_seq_len)
+        ]
+        return array([[rows]], dtype=float32)
+
+
 class MultiHeadAttention(Module):
     """Computes scaled dot-product attention across multiple parallel heads."""
+
+    if TYPE_CHECKING:
+        _causal_bias: array | None
 
     def __init__(
         self,
@@ -30,6 +56,16 @@ class MultiHeadAttention(Module):
         value_dims: int | None = None,
         value_output_dims: int | None = None,
         bias: bool = False,
+        *,
+        num_kv_heads: int | None = None,
+        head_dim: int | None = None,
+        use_qk_norm: bool = False,
+        qk_norm_eps: float = 1e-6,
+        qk_zero_centered_rmsnorm: bool = False,
+        rope_theta: float | None = None,
+        rope_traditional: bool = False,
+        max_seq_len: int = 2048,
+        is_causal: bool = False,
     ) -> None:
         """Initialize `MultiHeadAttention`.
 
@@ -42,28 +78,86 @@ class MultiHeadAttention(Module):
             value_dims: Internal value projection dimension (defaults to `dims`).
             value_output_dims: Final output projection dimension (defaults to `dims`).
             bias: Whether linear projections include additive bias.
+            num_kv_heads: Optional grouped-query key/value head count (defaults to `num_heads`).
+            head_dim: Optional explicit per-head dimension (defaults to `dims // num_heads`).
+            use_qk_norm: Whether to apply `RMSNorm` to per-head queries and keys.
+            qk_norm_eps: Epsilon for query/key `RMSNorm`.
+            qk_zero_centered_rmsnorm: Whether query/key `RMSNorm` uses `(1.0 + weight)` scaling.
+            rope_theta: Optional `RoPE` base frequency (`None` disables rotary embeddings).
+            rope_traditional: Whether optional `RoPE` rotates consecutive pairs.
+            max_seq_len: Maximum sequence length for precomputed RoPE and causal mask buffers.
+            is_causal: Whether to apply a precomputed buffer-backed causal attention mask.
 
         Raises:
-            ValueError: If `dims` or `value_dims` is not divisible by `num_heads`.
+            ValueError: If `dims`, `value_dims`, or `num_heads` violates head divisibility invariants.
 
         """
         super().__init__()
-        if dims % num_heads != 0:
-            raise ValueError(f"dims ({dims}) must be divisible by num_heads ({num_heads})")
+        eff_kv_heads: int = num_heads if num_kv_heads is None else num_kv_heads
+        if num_heads <= 0 or eff_kv_heads <= 0 or num_heads % eff_kv_heads != 0:
+            raise ValueError(
+                f"num_heads ({num_heads}) must be positive and divisible by num_kv_heads ({eff_kv_heads})"
+            )
+        if head_dim is None:
+            if dims % num_heads != 0:
+                raise ValueError(f"dims ({dims}) must be divisible by num_heads ({num_heads})")
+            eff_head_dim: int = dims // num_heads
+        else:
+            eff_head_dim = head_dim
+
         self.dims: int = dims
         self.num_heads: int = num_heads
+        self.num_kv_heads: int = eff_kv_heads
+        self.head_dim: int = eff_head_dim
+        self.is_causal: bool = is_causal
+        self.max_seq_len: int = max_seq_len
+
         q_in = query_input_dims if query_input_dims is not None else dims
         k_in = key_input_dims if key_input_dims is not None else dims
         v_in = value_input_dims if value_input_dims is not None else k_in
-        v_dims = value_dims if value_dims is not None else dims
+        q_proj_out = num_heads * eff_head_dim
+        kv_proj_out = eff_kv_heads * eff_head_dim
+        if value_dims is not None:
+            if value_dims % eff_kv_heads != 0:
+                raise ValueError(
+                    f"value_dims ({value_dims}) must be divisible by num_kv_heads ({eff_kv_heads})"
+                )
+            v_head_dim = value_dims // eff_kv_heads
+            v_proj_out = value_dims
+            out_proj_in = num_heads * v_head_dim
+        else:
+            v_proj_out = kv_proj_out
+            out_proj_in = q_proj_out
         v_out = value_output_dims if value_output_dims is not None else dims
-        if v_dims % num_heads != 0:
-            raise ValueError(f"value_dims ({v_dims}) must be divisible by num_heads ({num_heads})")
 
-        self.query_proj: Linear | array = Linear(q_in, dims, bias=bias)
-        self.key_proj: Linear | array = Linear(k_in, dims, bias=bias)
-        self.value_proj: Linear | array = Linear(v_in, v_dims, bias=bias)
-        self.out_proj: Linear | array = Linear(v_dims, v_out, bias=bias)
+        self.query_proj: Linear = Linear(q_in, q_proj_out, bias=bias)
+        self.key_proj: Linear = Linear(k_in, kv_proj_out, bias=bias)
+        self.value_proj: Linear = Linear(v_in, v_proj_out, bias=bias)
+        self.out_proj: Linear = Linear(out_proj_in, v_out, bias=bias)
+        self.q_norm: RMSNorm | None = (
+            RMSNorm(eff_head_dim, eps=qk_norm_eps, zero_centered=qk_zero_centered_rmsnorm)
+            if use_qk_norm
+            else None
+        )
+        self.k_norm: RMSNorm | None = (
+            RMSNorm(eff_head_dim, eps=qk_norm_eps, zero_centered=qk_zero_centered_rmsnorm)
+            if use_qk_norm
+            else None
+        )
+        self.rope: RoPE | None = (
+            RoPE(
+                eff_head_dim,
+                traditional=rope_traditional,
+                base=rope_theta,
+                max_seq_len=max_seq_len,
+            )
+            if rope_theta is not None
+            else None
+        )
+        if is_causal and max_seq_len > 0:
+            self._register_buffer("_causal_bias", _build_causal_bias_buffer(max_seq_len))
+        else:
+            self._register_buffer("_causal_bias", None)
         self.bias: bool = bias
 
     @staticmethod
@@ -104,44 +198,288 @@ class MultiHeadAttention(Module):
         b_sz, l_len, _ = queries.shape
         _, s_len, _ = keys.shape
 
-        q = (
-            self.query_proj(queries)
-            if isinstance(self.query_proj, Linear)
-            else mx.matmul(queries, self.query_proj)
-        )
-        k = (
-            self.key_proj(keys)
-            if isinstance(self.key_proj, Linear)
-            else mx.matmul(keys, self.key_proj)
-        )
-        v = (
-            self.value_proj(values)
-            if isinstance(self.value_proj, Linear)
-            else mx.matmul(values, self.value_proj)
-        )
+        q = mx.reshape(self.query_proj(queries), (b_sz, l_len, self.num_heads, -1))
+        k = mx.reshape(self.key_proj(keys), (b_sz, s_len, self.num_kv_heads, -1))
+        v = mx.reshape(self.value_proj(values), (b_sz, s_len, self.num_kv_heads, -1))
 
-        q = mx.reshape(q, (b_sz, l_len, self.num_heads, -1))
-        k = mx.reshape(k, (b_sz, s_len, self.num_heads, -1))
-        v = mx.reshape(v, (b_sz, s_len, self.num_heads, -1))
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+        if self.k_norm is not None:
+            k = self.k_norm(k)
 
         q = mx.transpose(q, (0, 2, 1, 3))
-        k = mx.transpose(k, (0, 2, 3, 1))
+        k = mx.transpose(k, (0, 2, 1, 3))
         v = mx.transpose(v, (0, 2, 1, 3))
 
-        scale = math.sqrt(float(q.shape[-1]))
-        scores = mx.divide(mx.matmul(q, k), scale)
-        if mask is not None:
-            scores = mx.add(scores, mask)
+        if self.rope is not None:
+            q = self.rope(q)
+            k = self.rope(k)
 
-        attn = mx.softmax(scores, axis=-1)
-        out = mx.matmul(attn, v)
+        eff_mask: array | str | None = mask
+        if self.is_causal:
+            c_buf = self._causal_bias
+            if (
+                isinstance(c_buf, array)
+                and not isinstance(l_len, SymbolicDim)
+                and not isinstance(s_len, SymbolicDim)
+                and int(l_len) <= self.max_seq_len
+                and int(s_len) <= self.max_seq_len
+            ):
+                c_slice = c_buf[:, :, : int(l_len), : int(s_len)]
+                eff_mask = c_slice if mask is None else mx.add(c_slice, mask)
+            else:
+                eff_mask = "causal" if mask is None else mask
+
+        scale = 1.0 / math.sqrt(float(q.shape[-1]))
+        out = mx_fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=eff_mask)
         out = mx.transpose(out, (0, 2, 1, 3))
         out = mx.reshape(out, (b_sz, l_len, -1))
-        return (
-            self.out_proj(out)
-            if isinstance(self.out_proj, Linear)
-            else mx.matmul(out, self.out_proj)
+        return self.out_proj(out)
+
+
+class GroupedQueryAttention(Module):
+    """Grouped-Query Attention (`GQA`) layer with optional QK-RMSNorm, RoPE, and buffer-backed causal mask."""
+
+    if TYPE_CHECKING:
+        _causal_bias: array | None
+
+    def __init__(
+        self,
+        dims: int,
+        num_heads: int,
+        num_kv_heads: int | None = None,
+        head_dim: int | None = None,
+        bias: bool = False,
+        use_qk_norm: bool = False,
+        qk_norm_eps: float = 1e-6,
+        qk_zero_centered_rmsnorm: bool = False,
+        rope_theta: float | None = None,
+        max_seq_len: int = 2048,
+        is_causal: bool = False,
+        *,
+        rope_traditional: bool = False,
+    ) -> None:
+        """Initialize `GroupedQueryAttention`.
+
+        Args:
+            dims: Input and output hidden dimensionality.
+            num_heads: Number of query attention heads.
+            num_kv_heads: Number of key/value attention heads (defaults to `num_heads`).
+            head_dim: Per-head projection dimension (defaults to `dims // num_heads`).
+            bias: Whether linear projections include additive bias.
+            use_qk_norm: Whether to apply per-head `RMSNorm` to queries and keys before RoPE.
+            qk_norm_eps: Numerical stability epsilon for query/key `RMSNorm`.
+            qk_zero_centered_rmsnorm: Whether query/key `RMSNorm` uses `(1.0 + weight)` scaling.
+            rope_theta: Optional `RoPE` base frequency (`None` disables rotary embeddings).
+            max_seq_len: Precomputed sequence buffer capacity for RoPE and `_causal_bias`.
+            is_causal: Whether to apply a frozen `_causal_bias` additive mask.
+            rope_traditional: Whether `RoPE` rotates consecutive feature pairs.
+
+        Raises:
+            ValueError: If `num_heads` is not divisible by `num_kv_heads` or `dims` is invalid.
+
+        """
+        super().__init__()
+        eff_kv_heads: int = num_heads if num_kv_heads is None else num_kv_heads
+        if num_heads <= 0 or eff_kv_heads <= 0 or num_heads % eff_kv_heads != 0:
+            raise ValueError(
+                f"num_heads ({num_heads}) must be positive and divisible by num_kv_heads ({eff_kv_heads})"
+            )
+        if head_dim is None:
+            if dims % num_heads != 0:
+                raise ValueError(f"dims ({dims}) must be divisible by num_heads ({num_heads})")
+            eff_head_dim: int = dims // num_heads
+        else:
+            eff_head_dim = head_dim
+
+        self.dims: int = dims
+        self.num_heads: int = num_heads
+        self.num_kv_heads: int = eff_kv_heads
+        self.head_dim: int = eff_head_dim
+        self.bias: bool = bias
+        self.use_qk_norm: bool = use_qk_norm
+        self.is_causal: bool = is_causal
+        self.max_seq_len: int = max_seq_len
+
+        q_dim: int = num_heads * eff_head_dim
+        kv_dim: int = eff_kv_heads * eff_head_dim
+        self.query_proj: Linear = Linear(dims, q_dim, bias=bias)
+        self.key_proj: Linear = Linear(dims, kv_dim, bias=bias)
+        self.value_proj: Linear = Linear(dims, kv_dim, bias=bias)
+        self.out_proj: Linear = Linear(q_dim, dims, bias=bias)
+
+        self.q_norm: RMSNorm | None = (
+            RMSNorm(eff_head_dim, eps=qk_norm_eps, zero_centered=qk_zero_centered_rmsnorm)
+            if use_qk_norm
+            else None
         )
+        self.k_norm: RMSNorm | None = (
+            RMSNorm(eff_head_dim, eps=qk_norm_eps, zero_centered=qk_zero_centered_rmsnorm)
+            if use_qk_norm
+            else None
+        )
+        self.rope: RoPE | None = (
+            RoPE(
+                eff_head_dim,
+                traditional=rope_traditional,
+                base=rope_theta,
+                max_seq_len=max_seq_len,
+            )
+            if rope_theta is not None
+            else None
+        )
+        if is_causal and max_seq_len > 0:
+            self._register_buffer("_causal_bias", _build_causal_bias_buffer(max_seq_len))
+        else:
+            self._register_buffer("_causal_bias", None)
+
+    @property
+    def q_proj(self) -> Linear:
+        """Alias returning `self.query_proj`.
+
+        Returns:
+            Query `Linear` projection module.
+
+        """
+        return self.query_proj
+
+    @q_proj.setter
+    def q_proj(self, value: Linear) -> None:
+        """Assign `self.query_proj`.
+
+        Args:
+            value: Replacement query `Linear` projection module.
+
+        """
+        self.query_proj = value
+
+    @property
+    def k_proj(self) -> Linear:
+        """Alias returning `self.key_proj`.
+
+        Returns:
+            Key `Linear` projection module.
+
+        """
+        return self.key_proj
+
+    @k_proj.setter
+    def k_proj(self, value: Linear) -> None:
+        """Assign `self.key_proj`.
+
+        Args:
+            value: Replacement key `Linear` projection module.
+
+        """
+        self.key_proj = value
+
+    @property
+    def v_proj(self) -> Linear:
+        """Alias returning `self.value_proj`.
+
+        Returns:
+            Value `Linear` projection module.
+
+        """
+        return self.value_proj
+
+    @v_proj.setter
+    def v_proj(self, value: Linear) -> None:
+        """Assign `self.value_proj`.
+
+        Args:
+            value: Replacement value `Linear` projection module.
+
+        """
+        self.value_proj = value
+
+    @property
+    def o_proj(self) -> Linear:
+        """Alias returning `self.out_proj`.
+
+        Returns:
+            Output `Linear` projection module.
+
+        """
+        return self.out_proj
+
+    @o_proj.setter
+    def o_proj(self, value: Linear) -> None:
+        """Assign `self.out_proj`.
+
+        Args:
+            value: Replacement output `Linear` projection module.
+
+        """
+        self.out_proj = value
+
+    def __call__(
+        self,
+        queries: array,
+        keys: array | None = None,
+        values: array | None = None,
+        mask: array | None = None,
+        *,
+        offset: int = 0,
+    ) -> array:
+        """Compute grouped-query attention over `queries` (and optional `keys`, `values`).
+
+        Args:
+            queries: Query tensor of shape `(B, L, dims)`.
+            keys: Optional key tensor of shape `(B, S, dims)` (defaults to `queries` for self-attention).
+            values: Optional value tensor of shape `(B, S, dims)` (defaults to `keys`).
+            mask: Optional additive attention mask broadcastable to `(B, H, L, S)`.
+            offset: Starting sequence offset forwarded to `RoPE` and causal mask slicing.
+
+        Returns:
+            Projected attention output `array` of shape `(B, L, dims)`.
+
+        """
+        k_in: array = queries if keys is None else keys
+        v_in: array = k_in if values is None else values
+        b_sz, l_len, _ = queries.shape
+        _, s_len, _ = k_in.shape
+
+        q = mx.reshape(self.query_proj(queries), (b_sz, l_len, self.num_heads, self.head_dim))
+        k = mx.reshape(self.key_proj(k_in), (b_sz, s_len, self.num_kv_heads, self.head_dim))
+        v = mx.reshape(self.value_proj(v_in), (b_sz, s_len, self.num_kv_heads, self.head_dim))
+
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+        if self.k_norm is not None:
+            k = self.k_norm(k)
+
+        q = mx.transpose(q, (0, 2, 1, 3))
+        k = mx.transpose(k, (0, 2, 1, 3))
+        v = mx.transpose(v, (0, 2, 1, 3))
+
+        if self.rope is not None:
+            q = self.rope(q, offset=offset)
+            k = self.rope(k, offset=offset)
+
+        eff_mask: array | str | None = mask
+        if self.is_causal:
+            c_buf = self._causal_bias
+            if (
+                isinstance(c_buf, array)
+                and not isinstance(l_len, SymbolicDim)
+                and not isinstance(s_len, SymbolicDim)
+                and offset >= 0
+                and offset + int(l_len) <= self.max_seq_len
+                and int(s_len) <= self.max_seq_len
+            ):
+                c_slice = c_buf[:, :, offset : offset + int(l_len), : int(s_len)]
+                eff_mask = c_slice if mask is None else mx.add(c_slice, mask)
+            else:
+                eff_mask = "causal" if mask is None else mask
+
+        scale = 1.0 / math.sqrt(float(self.head_dim))
+        attn_out = mx_fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=eff_mask)
+        merged = mx.reshape(
+            mx.transpose(attn_out, (0, 2, 1, 3)),
+            (b_sz, l_len, self.num_heads * self.head_dim),
+        )
+        return self.out_proj(merged)
 
 
 class TransformerEncoderLayer(Module):
@@ -506,6 +844,7 @@ class Transformer(Module):
 
 
 __all__ = [
+    "GroupedQueryAttention",
     "MultiHeadAttention",
     "Transformer",
     "TransformerDecoder",

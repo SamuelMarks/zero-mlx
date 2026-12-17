@@ -453,6 +453,7 @@ class Module(metaclass=_ModuleMeta):
 
     _state: dict[str, ModuleAttrValue] | None = None
     _frozen: set[str] | None = None
+    _buffers: set[str] | None = None
     _pending_children: list[Module] | None = None
 
     if TYPE_CHECKING:
@@ -468,6 +469,9 @@ class Module(metaclass=_ModuleMeta):
         bias_hh = ModuleAttr("bias_hh")
         running_mean = ModuleAttr("running_mean")
         running_var = ModuleAttr("running_var")
+        _cos_cache = ModuleAttr("_cos_cache")
+        _sin_cache = ModuleAttr("_sin_cache")
+        _causal_bias = ModuleAttr("_causal_bias")
         layers = ModuleAttr("layers")
         query_proj = ModuleAttr("query_proj")
         key_proj = ModuleAttr("key_proj")
@@ -811,6 +815,7 @@ class Module(metaclass=_ModuleMeta):
         if self._state is None:
             self._state = {"training": True}
             self._frozen = set()
+            self._buffers = set()
         return self._state
 
     def __getitem__(self, key: str) -> ModuleAttrValue:
@@ -891,6 +896,28 @@ class Module(metaclass=_ModuleMeta):
         """
         _ = self._state_dict()
         return self._frozen if self._frozen is not None else set()
+
+    def _get_buffer_set(self) -> set[str]:
+        """Return the mutable set of registered non-trainable buffer keys.
+
+        Returns:
+            Set of registered buffer key strings.
+
+        """
+        _ = self._state_dict()
+        return self._buffers if self._buffers is not None else set()
+
+    def _register_buffer(self, name: str, value: array | None) -> None:
+        """Store `value` in the module state dictionary as a frozen non-trainable buffer.
+
+        Args:
+            name: Buffer attribute key (e.g., `'_cos_cache'`, `'_causal_bias'`).
+            value: Buffer `array` or `None`.
+
+        """
+        self._state_dict()[name] = value
+        self._get_frozen_set().add(name)
+        self._get_buffer_set().add(name)
 
     def parameters(self) -> dict[str, PyTree]:
         """Return a nested dictionary of all parameters in this module and its submodules.

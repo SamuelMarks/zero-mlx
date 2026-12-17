@@ -43,7 +43,12 @@ class Linear(Module):
         """
         out = mx.matmul(x, self.weight.T)
         if self.bias is not None:
-            out = out + self.bias
+            bias_aligned = (
+                mx.reshape(self.bias, (*(1 for _ in range(out.ndim - 1)), self.bias.shape[0]))
+                if out.ndim > 1
+                else self.bias
+            )
+            out = out + bias_aligned
         return out
 
     def to_quantized(
@@ -187,7 +192,12 @@ class AllToShardedLinear(Module):
         """
         out = mx.matmul(x, self.weight.T)
         if self.bias is not None:
-            out = out + self.bias
+            bias_aligned = (
+                mx.reshape(self.bias, (*(1 for _ in range(out.ndim - 1)), self.bias.shape[0]))
+                if out.ndim > 1
+                else self.bias
+            )
+            out = out + bias_aligned
         return out
 
 
@@ -253,7 +263,12 @@ class ShardedToAllLinear(Module):
         """
         out = mx.matmul(x, self.weight.T)
         if self.bias is not None:
-            out = out + self.bias
+            bias_aligned = (
+                mx.reshape(self.bias, (*(1 for _ in range(out.ndim - 1)), self.bias.shape[0]))
+                if out.ndim > 1
+                else self.bias
+            )
+            out = out + bias_aligned
         return out
 
 

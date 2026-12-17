@@ -148,14 +148,21 @@ def rope(
         return a_arr
     base_val: float = 10000.0 if base is None else base
     freqs_arr: array | None = _as_array(freqs) if freqs is not None else None
+    cache_len: int = (
+        max(int(a_arr.shape[-2]) + max(0, offset), 1)
+        if isinstance(offset, int) and not isinstance(offset, bool)
+        else max(int(a_arr.shape[-2]), 1)
+    )
     rope_layer = RoPE(
         dims,
         traditional=traditional,
         base=base_val,
         scale=scale,
         freqs=freqs_arr,
+        max_seq_len=cache_len,
     )
-    return rope_layer(a_arr, offset=offset).astype(a_arr.dtype)
+    out = rope_layer(a_arr, offset=offset)
+    return out if out.dtype == a_arr.dtype else out.astype(a_arr.dtype)
 
 
 def scaled_dot_product_attention(
@@ -197,17 +204,17 @@ def scaled_dot_product_attention(
         and q_arr.shape[1] % k_arr.shape[1] == 0
     ):
         repeats = q_arr.shape[1] // k_arr.shape[1]
-        k_exp = mx.expand_dims(k_arr, axis=2)
+        k_exp = k_arr.reshape((k_arr.shape[0], k_arr.shape[1], 1, k_arr.shape[2], k_arr.shape[3]))
         k_arr = mx.concatenate([k_exp] * repeats, axis=2).reshape(
             (k_arr.shape[0], q_arr.shape[1], k_arr.shape[2], k_arr.shape[3])
         )
-        v_exp = mx.expand_dims(v_arr, axis=2)
+        v_exp = v_arr.reshape((v_arr.shape[0], v_arr.shape[1], 1, v_arr.shape[2], v_arr.shape[3]))
         v_arr = mx.concatenate([v_exp] * repeats, axis=2).reshape(
             (v_arr.shape[0], q_arr.shape[1], v_arr.shape[2], v_arr.shape[3])
         )
     k_t = mx.swapaxes(k_arr, -1, -2) if k_arr.ndim >= 2 else k_arr
     scores = (q_arr @ k_t) * scale
-    if mask == "causal":
+    if isinstance(mask, str) and mask == "causal":
         l_q = scores.shape[-2]
         l_k = scores.shape[-1]
         q_idx = mx.arange(l_q).reshape((l_q, 1)) + (l_k - l_q)

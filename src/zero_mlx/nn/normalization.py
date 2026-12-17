@@ -78,15 +78,15 @@ class BatchNorm(Module):
             Normalized `array`.
 
         """
-        axis = tuple(range(len(x.shape) - 1))
-        batch_mean = mx.mean(x, axis=axis, keepdims=True)
-        batch_var = mx.var(x, axis=axis, keepdims=True, ddof=0)
-        if (
-            self.track_running_stats
-            and self.running_mean is not None
-            and self.running_var is not None
-        ):
-            if self.training:
+        if self.training:
+            axis = tuple(range(len(x.shape) - 1))
+            mean = mx.mean(x, axis=axis, keepdims=True)
+            var = mx.var(x, axis=axis, keepdims=True, ddof=0)
+            if (
+                self.track_running_stats
+                and self.running_mean is not None
+                and self.running_var is not None
+            ):
                 mean_1d = mx.mean(x, axis=axis, keepdims=False)
                 var_1d = mx.var(x, axis=axis, keepdims=False, ddof=0)
                 new_rm = (1.0 - self.momentum) * self.running_mean + self.momentum * mean_1d
@@ -99,14 +99,17 @@ class BatchNorm(Module):
                 if not is_symbolic or _ALLOW_TRACED_BUFFER_MUTATION.get():
                     self.running_mean = new_rm
                     self.running_var = new_rv
-                mean = batch_mean
-                var = batch_var
-            else:
-                mean = self.running_mean
-                var = self.running_var
+        elif (
+            self.track_running_stats
+            and self.running_mean is not None
+            and self.running_var is not None
+        ):
+            mean = self.running_mean
+            var = self.running_var
         else:
-            mean = batch_mean
-            var = batch_var
+            axis = tuple(range(len(x.shape) - 1))
+            mean = mx.mean(x, axis=axis, keepdims=True)
+            var = mx.var(x, axis=axis, keepdims=True, ddof=0)
         out = mx.divide(mx.subtract(x, mean), mx.sqrt(mx.add(var, self.eps)))
         if self.weight is not None:
             out = mx.multiply(out, self.weight)
@@ -299,18 +302,25 @@ class LayerNorm(Module):
 class RMSNorm(Module):
     """Applies Root Mean Square Normalization over the last dimension(s) of the input."""
 
-    def __init__(self, dims: int | tuple[int, ...], eps: float = 1e-5) -> None:
+    def __init__(
+        self,
+        dims: int | tuple[int, ...],
+        eps: float = 1e-5,
+        zero_centered: bool = False,
+    ) -> None:
         """Initialize `RMSNorm`.
 
         Args:
             dims: Feature dimension or tuple of trailing dimensions.
             eps: Value added to mean square for numerical stability.
+            zero_centered: If True, apply `(1.0 + weight)` scaling (zero-initialized `weight`).
 
         """
         super().__init__()
         self.dims: tuple[int, ...] = dims if isinstance(dims, tuple) else (dims,)
         self.eps: float = eps
-        self.weight: array = mx.ones(self.dims)
+        self.zero_centered: bool = zero_centered
+        self.weight: array = mx.zeros(self.dims) if zero_centered else mx.ones(self.dims)
 
     def __call__(self, x: array) -> array:
         """Apply RMS Normalization to `x`.
@@ -325,7 +335,10 @@ class RMSNorm(Module):
         axis = tuple(range(len(x.shape) - len(self.dims), len(x.shape)))
         var = mx.mean(mx.square(x), axis=axis, keepdims=True)
         out = mx.divide(x, mx.sqrt(mx.add(var, self.eps)))
-        return mx.multiply(out, self.weight)
+        scale = mx.add(1.0, self.weight) if self.zero_centered else self.weight
+        if out.ndim > scale.ndim:
+            scale = mx.reshape(scale, (*(1 for _ in range(out.ndim - scale.ndim)), *scale.shape))
+        return mx.multiply(out, scale)
 
 
 __all__ = ["BatchNorm", "GroupNorm", "InstanceNorm", "LayerNorm", "RMSNorm"]

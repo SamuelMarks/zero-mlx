@@ -1003,7 +1003,69 @@ class array:
             Matrix product `array`.
 
         """
+        import zero_mlx.ops as _ops
+
         t_other, dt = self._coerce_other(other)
+        rhs_arr = array(t_other, dtype=dt)
+        if self.ndim == 1 and rhs_arr.ndim == 1:
+            return _ops.sum(self * rhs_arr).astype(dt)
+        if self.ndim == 1 and rhs_arr.ndim >= 2:
+            prod_l = array_from_op_value(
+                sops.matmul(_ops.expand_dims(self, axis=0)._tensor, t_other),
+                dtype=dt,
+                op_name="matmul",
+            )
+            return _ops.squeeze(prod_l, axis=-2)
+        if self.ndim >= 2 and rhs_arr.ndim == 1:
+            prod_r = array_from_op_value(
+                sops.matmul(self._tensor, _ops.expand_dims(rhs_arr, axis=-1)._tensor),
+                dtype=dt,
+                op_name="matmul",
+            )
+            return _ops.squeeze(prod_r, axis=-1)
+        if (
+            not _compiler_config.eager_mode
+            or global_tracing_state.is_tracing
+            or isinstance(self._tensor.data, ProxyTensor)
+            or isinstance(t_other.data, ProxyTensor)
+        ) and not any(isinstance(d, SymbolicDim) for d in (*self.shape, *rhs_arr.shape)):
+            if self.ndim > 2 and rhs_arr.ndim == 2:
+                k_dim = int(self.shape[-1])
+                n_dim = int(rhs_arr.shape[1])
+                m_flat = math.prod(int(d) for d in self.shape[:-1])
+                lhs_2d = self.reshape((m_flat, k_dim))
+                out_2d = array_from_op_value(
+                    sops.matmul(lhs_2d._tensor, t_other),
+                    dtype=dt,
+                    op_name="matmul",
+                )
+                return out_2d.reshape((*self.shape[:-1], n_dim))
+            if (
+                self.ndim > 2
+                and rhs_arr.ndim > 2
+                and self.shape[:-2] == rhs_arr.shape[:-2]
+                and 1 <= math.prod(int(d) for d in self.shape[:-2]) <= 32
+            ):
+                batch_dims = tuple(int(d) for d in self.shape[:-2])
+                batch_count = math.prod(batch_dims)
+                m_dim = int(self.shape[-2])
+                k_dim = int(self.shape[-1])
+                n_dim = int(rhs_arr.shape[-1])
+                lhs_3d = self.reshape((batch_count, m_dim, k_dim))
+                rhs_3d = rhs_arr.reshape((batch_count, k_dim, n_dim))
+                slices: list[array] = [
+                    array_from_op_value(
+                        sops.matmul(
+                            lhs_3d[b_i : b_i + 1].reshape((m_dim, k_dim))._tensor,
+                            rhs_3d[b_i : b_i + 1].reshape((k_dim, n_dim))._tensor,
+                        ),
+                        dtype=dt,
+                        op_name="matmul",
+                    ).reshape((1, m_dim, n_dim))
+                    for b_i in range(batch_count)
+                ]
+                stacked = slices[0] if len(slices) == 1 else _ops.concatenate(slices, axis=0)
+                return stacked.reshape((*batch_dims, m_dim, n_dim))
         return array_from_op_value(sops.matmul(self._tensor, t_other), dtype=dt, op_name="matmul")
 
     def __imatmul__(self, other: ArrayInput) -> array:

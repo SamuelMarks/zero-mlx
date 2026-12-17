@@ -1464,6 +1464,71 @@ def sigmoid(a: ArrayInput, *, stream: StreamOrDevice = None) -> array:
     return 1.0 / (1.0 + exp(-arr, stream=stream))
 
 
+def _resolve_traced_last_axis_width(arr: array, axis: AxesLike) -> int | None:
+    """Return concrete trailing axis size when `axis` selects only the final axis of `arr`.
+
+    Args:
+        arr: Input `array` under AoT tracing.
+        axis: Reduction axis or axes specification.
+
+    Returns:
+        Positive concrete integer width (`1 <= width <= 256`) if `axis` targets only the
+        last axis of `arr` and that dimension is static, otherwise `None`.
+
+    """
+    ndim = arr.ndim
+    if ndim < 1:
+        return None
+    if isinstance(axis, int) and not isinstance(axis, bool):
+        norm_ax = axis if axis >= 0 else ndim + axis
+        if norm_ax != ndim - 1:
+            return None
+    elif isinstance(axis, (list, tuple)) and len(axis) == 1:
+        ax0 = axis[0]
+        norm_ax = ax0 if ax0 >= 0 else ndim + ax0
+        if norm_ax != ndim - 1:
+            return None
+    else:
+        return None
+    last_d = arr.shape[-1]
+    if isinstance(last_d, SymbolicDim):
+        return None
+    width = int(last_d)
+    return width if 1 <= width <= 256 else None
+
+
+def _traced_last_axis_tree_reduce(arr: array, last_dim: int, *, use_max: bool) -> array:
+    """Reduce the trailing axis of `arr` (`keepdims=True`) via balanced `Slice` + `Add`/`Max` halving.
+
+    Args:
+        arr: Input `array` whose trailing dimension has static size `last_dim >= 1`.
+        last_dim: Concrete integer size of the trailing dimension.
+        use_max: When `True`, combine halves with elementwise `maximum`; otherwise `+`.
+
+    Returns:
+        Reduced `array` with trailing dimension `1`.
+
+    """
+    cur = arr
+    width = last_dim
+    acc_odd: array | None = None
+    while width > 1:
+        half_w = width // 2
+        if width % 2 == 1:
+            tail = cur[..., width - 1 : width]
+            if acc_odd is None:
+                acc_odd = tail
+            else:
+                acc_odd = maximum(acc_odd, tail) if use_max else (acc_odd + tail)
+        left = cur[..., :half_w]
+        right = cur[..., half_w : 2 * half_w]
+        cur = maximum(left, right) if use_max else (left + right)
+        width = half_w
+    if acc_odd is None:
+        return cur
+    return maximum(cur, acc_odd) if use_max else (cur + acc_odd)
+
+
 def softmax(
     a: ArrayInput,
     axis: AxesLike = None,
@@ -1485,6 +1550,13 @@ def softmax(
     """
     _ = precise
     arr = _as_array(a)
+    if not _compiler_config.eager_mode or global_tracing_state.is_tracing:
+        last_w = _resolve_traced_last_axis_width(arr, axis)
+        if last_w is not None:
+            m_tree = _traced_last_axis_tree_reduce(arr, last_w, use_max=True)
+            e_tree = exp(arr - m_tree, stream=stream)
+            s_tree = _traced_last_axis_tree_reduce(e_tree, last_w, use_max=False)
+            return (e_tree / s_tree).astype(arr.dtype)
     m = max(arr, axis=axis, keepdims=True, stream=stream)
     e = exp(arr - m, stream=stream)
     return (e / sum(e, axis=axis, keepdims=True, stream=stream)).astype(arr.dtype)
@@ -2511,6 +2583,11 @@ def mean(
     arr = _as_array(a)
     out_dt = float32 if arr.dtype.value.startswith(("int", "uint", "bool")) else arr.dtype
     if not _compiler_config.eager_mode or global_tracing_state.is_tracing:
+        if keepdims:
+            last_w = _resolve_traced_last_axis_width(arr, axis)
+            if last_w is not None:
+                sum_tree = _traced_last_axis_tree_reduce(arr.astype(out_dt), last_w, use_max=False)
+                return (sum_tree * (1.0 / float(last_w))).astype(out_dt)
         count = _reduction_element_count(arr.shape, axis)
         if count is not None:
             summed = sum(arr.astype(out_dt), axis=axis, keepdims=keepdims, stream=stream)
@@ -2595,6 +2672,56 @@ def std(
     )
 
 
+def _canonicalize_traced_extrema_reduce(
+    arr: array,
+    res_t: Tensor,
+    canonical_op: Literal["ReduceMax", "ReduceMin"],
+    axis: AxesLike,
+    keepdims: bool,
+) -> Tensor:
+    """Rewrite a traced unary `"Max"`/`"Min"` reduction node to canonical `"ReduceMax"`/`"ReduceMin"`.
+
+    Args:
+        arr: Source input `array` being reduced.
+        res_t: Compiler `Tensor` returned by `sops.max` or `sops.min`.
+        canonical_op: Canonical ONNX reduction op name (`"ReduceMax"` or `"ReduceMin"`).
+        axis: Axis, sequence of axes, or `None` for full reduction.
+        keepdims: Whether reduced axes are retained with length 1.
+
+    Returns:
+        `Tensor` whose traced `ProxyTensor` and `LogicalNode` carry `canonical_op` and exact reduced shape.
+
+    """
+    if not isinstance(res_t.data, ProxyTensor) or global_tracing_state.active_graph is None:
+        return res_t
+    ndim = arr.ndim
+    if axis is None:
+        norm_axes: set[int] = set(range(ndim))
+    elif isinstance(axis, int):
+        norm_axes = {axis if axis >= 0 else ndim + axis}
+    else:
+        norm_axes = {ax if ax >= 0 else ndim + ax for ax in axis}
+    if keepdims:
+        red_shape: tuple[int, ...] = tuple(
+            1 if idx in norm_axes else dim for idx, dim in enumerate(arr.shape)
+        )
+    else:
+        red_shape = tuple(dim for idx, dim in enumerate(arr.shape) if idx not in norm_axes)
+    nid = str(res_t.data.id)
+    node = global_tracing_state.active_graph.nodes.get(nid)
+    if node is not None:
+        node.op_type = canonical_op
+        node.attributes = {
+            "axes": sorted(norm_axes),
+            "keepdims": 1 if keepdims else 0,
+        }
+        node.shape_metadata = tuple(int(d) for d in red_shape)
+    return Tensor(
+        ProxyTensor(nid, red_shape, res_t.data.dtype),
+        TensorConfig(red_shape, res_t.dtype, res_t.device),
+    )
+
+
 def min(
     a: ArrayInput,
     axis: AxesLike = None,
@@ -2616,7 +2743,11 @@ def min(
     """
     _ = stream
     arr = _as_array(a)
-    return array(sops.min(arr._tensor, axis=axis, keepdims=keepdims), dtype=arr.dtype)
+    raw_t = sops.min(arr._tensor, axis=axis, keepdims=keepdims)
+    return array(
+        _canonicalize_traced_extrema_reduce(arr, raw_t, "ReduceMin", axis, keepdims),
+        dtype=arr.dtype,
+    )
 
 
 def max(
@@ -2640,7 +2771,11 @@ def max(
     """
     _ = stream
     arr = _as_array(a)
-    return array(sops.max(arr._tensor, axis=axis, keepdims=keepdims), dtype=arr.dtype)
+    raw_t = sops.max(arr._tensor, axis=axis, keepdims=keepdims)
+    return array(
+        _canonicalize_traced_extrema_reduce(arr, raw_t, "ReduceMax", axis, keepdims),
+        dtype=arr.dtype,
+    )
 
 
 def minmax(
