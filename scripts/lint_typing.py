@@ -27,7 +27,9 @@ BANNED_REFLECTION_FUNCS: frozenset[str] = frozenset(
 BANNED_DUNDER_METHODS: frozenset[str] = frozenset(
     {"__getattr__", "__getattribute__", "__setattr__", "__delattr__"}
 )
-BANNED_TYPE_NAMES: frozenset[str] = frozenset({"Any", "object", "AnyType", "WeakKeyDictionary"})
+BANNED_TYPE_NAMES: frozenset[str] = frozenset(
+    {"Any", "object", "AnyType", "WeakKeyDictionary", "ellipsis"}
+)
 
 
 def _check_annotation(node: ast.AST | None, filepath: str) -> list[str]:
@@ -109,7 +111,7 @@ def _check_ast_node(filepath: str, node: ast.AST) -> list[str]:
     violations: list[str] = []
     if isinstance(node, ast.ImportFrom):
         for alias in node.names:
-            if alias.name in ("Any", "cast", "WeakKeyDictionary"):
+            if alias.name in ("Any", "cast", "WeakKeyDictionary", "ellipsis"):
                 violations.append(f"{filepath}:{node.lineno}: prohibited import '{alias.name}'")
     elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         violations.extend(_check_function_node(filepath, node))

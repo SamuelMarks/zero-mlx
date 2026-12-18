@@ -236,10 +236,12 @@ def test_lint_typing(tmp_path: pathlib.Path) -> None:
         [
             '"""Bad module."""',
             f"# {r_nq}",
+            "from builtins import ellipsis",
             "from typing import Any, cast",
             "import typing",
             f"x: Any = 1  # {p_nc}",
             f"y: typing.Any = 2  # {t_ig}",
+            "z: ellipsis = ...",
             "Any = int",
             "def untyped(a, b: object):",
             '    getattr(a, "x")',
@@ -250,7 +252,9 @@ def test_lint_typing(tmp_path: pathlib.Path) -> None:
         ],
     )
     violations = ltype.scan_directory(str(tmp_path))
-    assert len(violations) >= 6
+    assert len(violations) >= 8
+    assert any("prohibited import 'ellipsis'" in v for v in violations)
+    assert any("prohibited type annotation 'ellipsis'" in v for v in violations)
     with pytest.raises(SystemExit):
         ltype.main([str(bad_file)])
 

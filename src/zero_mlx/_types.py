@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+from types import EllipsisType
 from typing import TYPE_CHECKING, Literal, Mapping, Protocol, Sequence, Union, runtime_checkable
 
 from zero_mlx.device import Device, DeviceType, Stream, StreamOrDeviceInput
 from zero_mlx.dtypes import DType, DTypeInput, DtypeCategory
 
 if TYPE_CHECKING:
-    from builtins import ellipsis
     from zero_mlx.array import array
 
 Scalar = Union[int, float, bool, complex]
@@ -111,7 +111,7 @@ ArrayInput = Union[
 ]
 
 IndexElement = Union[
-    int, "slice[int | None, int | None, int | None]", "array", list[int], "ellipsis", None
+    int, "slice[int | None, int | None, int | None]", "array", list[int], EllipsisType, None
 ]
 IndexLike = Union[IndexElement, tuple[IndexElement, ...]]
 

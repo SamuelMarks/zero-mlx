@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import pathlib
-from typing import Iterator
+from types import EllipsisType
+from typing import ForwardRef, Iterator, get_args
 
 from ml_switcheroo_compiler import (
     CompilerError,
@@ -72,6 +73,7 @@ from zero_mlx._narrow import (
     require_tensor_triple,
     static_shape_tuple,
 )
+from zero_mlx._types import IndexElement, IndexLike
 from zero_mlx.array import array
 from zero_mlx.device import Device, DeviceType, parse_device_spec_result
 from zero_mlx.dtypes import DType, resolve_dtype_result
@@ -701,3 +703,19 @@ def test_anchored_ellipsis_coverage_branches() -> None:
         return_counts=False,
     )
     assert isinstance(u_idx, tuple) and len(u_idx) == 2
+
+
+def test_index_element_uses_types_ellipsis_type() -> None:
+    """Verify `IndexElement` and `IndexLike` use `types.EllipsisType` cleanly at runtime."""
+    index_args = get_args(IndexElement)
+    assert EllipsisType in index_args
+    assert ForwardRef("ellipsis") not in index_args
+
+    elem: IndexElement = ...
+    idx_like: IndexLike = (..., 1)
+    assert isinstance(elem, EllipsisType)
+
+    mat = array([[1.0, 2.0], [3.0, 4.0]], dtype=mx.float32)
+    assert mat[elem].tolist() == [[1.0, 2.0], [3.0, 4.0]]
+    assert mat[idx_like].tolist() == [2.0, 4.0]
+    assert mat.at[idx_like].add(10.0).tolist() == [[1.0, 12.0], [3.0, 14.0]]
