@@ -12,6 +12,7 @@ ALLOWED_3RD_PARTY: set[str] = {
     "pydantic",
     "cdd",
     "cdd_python",
+    "ml_switcheroo_types",
     "ml_switcheroo_ir",
     "ml_switcheroo_compiler",
     "ml_ecosystem_snapshots",

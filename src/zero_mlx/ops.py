@@ -814,6 +814,28 @@ def sign(a: ArrayInput, *, stream: StreamOrDevice = None) -> array:
     return array(sops.sign(arr._tensor), dtype=arr.dtype)
 
 
+def signbit(a: ArrayInput, *, stream: StreamOrDevice = None) -> array:
+    """Test element-wise whether the sign bit is set (`True` for negative values, `-0.0`, and `-nan`).
+
+    Args:
+        a: Input array or scalar with a non-complex dtype.
+        stream: Optional stream or device.
+
+    Returns:
+        Boolean `array` with the same shape as `a`.
+
+    Raises:
+        ValueError: If `a` has a complex data type.
+
+    """
+    arr = _as_array(a)
+    if issubdtype(arr.dtype, DtypeCategory.complexfloating):
+        raise ValueError("signbit is not supported for complex dtypes")
+    if arr.dtype == bool_ or issubdtype(arr.dtype, DtypeCategory.unsignedinteger):
+        return zeros(arr.shape, dtype=bool_, stream=stream)
+    return array(sops.signbit(arr._tensor), dtype=bool_)
+
+
 def ceil(a: ArrayInput, *, stream: StreamOrDevice = None) -> array:
     """Return the ceiling of the input, element-wise.
 
@@ -4816,6 +4838,110 @@ def block_masked_mm(
     arr_a = _as_array(a)
     arr_b = _as_array(b)
     return arr_a @ arr_b
+
+
+def _extract_grouped_mm_segments(
+    offs_arr: array,
+    num_experts: int,
+    num_tokens: int,
+) -> list[tuple[int, int]]:
+    """Normalize `grouped_mm` `token_offsets` into `(start, end)` token index ranges per expert.
+
+    Args:
+        offs_arr: 1D (`(E,)` or `(E + 1,)`) or 2D (`(E, 2)`) integer offset array.
+        num_experts: Number of experts `E` (`b.shape[0]`).
+        num_tokens: Total token count `M` (`a.shape[0]`).
+
+    Returns:
+        List of `num_experts` clamped `(start, end)` integer intervals.
+
+    Raises:
+        ValueError: If `offs_arr` does not have shape `(E,)`, `(E + 1,)`, or `(E, 2)`.
+
+    """
+    if offs_arr.ndim == 1:
+        flat = [int(offs_arr[i].item().real) for i in range(offs_arr.shape[0])]
+        if len(flat) == num_experts:
+            pairs = [(0 if i == 0 else flat[i - 1], flat[i]) for i in range(num_experts)]
+        elif len(flat) == num_experts + 1:
+            pairs = [(flat[i], flat[i + 1]) for i in range(num_experts)]
+        else:
+            raise ValueError(
+                f"token_offsets length {len(flat)} must match E ({num_experts}) or E + 1 ({num_experts + 1})"
+            )
+    elif offs_arr.ndim == 2 and offs_arr.shape == (num_experts, 2):
+        pairs = [
+            (int(offs_arr[i, 0].item().real), int(offs_arr[i, 1].item().real))
+            for i in range(num_experts)
+        ]
+    else:
+        raise ValueError(
+            f"token_offsets must have shape ({num_experts},), ({num_experts + 1},), or ({num_experts}, 2)"
+        )
+
+    clamped: list[tuple[int, int]] = []
+    for s_raw, e_raw in pairs:
+        s_clamped = builtins.max(0, builtins.min(num_tokens, s_raw))
+        e_clamped = builtins.max(s_clamped, builtins.min(num_tokens, e_raw))
+        clamped.append((s_clamped, e_clamped))
+    return clamped
+
+
+def grouped_mm(
+    a: ArrayInput,
+    b: ArrayInput,
+    token_offsets: ArrayInput,
+    *,
+    stream: StreamOrDevice = None,
+) -> array:
+    """Perform expert-grouped matrix multiplication across token segments defined by `token_offsets`.
+
+    Args:
+        a: 2D input token matrix of shape `(M, K)`.
+        b: 3D expert weight tensor of shape `(E, K, N)`.
+        token_offsets: 1D `(E,)` end-offsets (or `(E + 1,)` / `(E, 2)` boundaries) partitioning `M`.
+        stream: Optional stream or device.
+
+    Returns:
+        Grouped matrix multiplication result `array` of shape `(M, N)`.
+
+    Raises:
+        ValueError: If `a`, `b`, or `token_offsets` have incompatible ranks or dimensions.
+
+    """
+    arr_a = _as_array(a)
+    arr_b = _as_array(b)
+    if arr_a.ndim != 2 or arr_b.ndim != 3 or arr_a.shape[1] != arr_b.shape[1]:
+        raise ValueError(
+            f"grouped_mm expects a of shape (M, K) and b of shape (E, K, N), got {arr_a.shape} and {arr_b.shape}"
+        )
+    num_tokens, _ = arr_a.shape
+    num_experts, _, out_cols = arr_b.shape
+    segments = _extract_grouped_mm_segments(_as_array(token_offsets), num_experts, num_tokens)
+    out_dt = promote_dtypes(arr_a.dtype, arr_b.dtype)
+    if num_tokens == 0:
+        return zeros((0, out_cols), dtype=out_dt, stream=stream)
+
+    is_contiguous = (
+        len(segments) > 0
+        and segments[0][0] == 0
+        and segments[-1][1] == num_tokens
+        and builtins.all(segments[i][1] == segments[i + 1][0] for i in range(len(segments) - 1))
+    )
+    if is_contiguous:
+        chunks: list[array] = [
+            matmul(arr_a[s_idx:e_idx, :], arr_b[idx], stream=stream).astype(out_dt)
+            for idx, (s_idx, e_idx) in enumerate(segments)
+            if e_idx > s_idx
+        ]
+        return concatenate(chunks, axis=0, stream=stream)
+
+    out = zeros((num_tokens, out_cols), dtype=out_dt, stream=stream)
+    for idx, (s_idx, e_idx) in enumerate(segments):
+        if e_idx > s_idx:
+            seg_prod = matmul(arr_a[s_idx:e_idx, :], arr_b[idx], stream=stream).astype(out_dt)
+            out = out.at[s_idx:e_idx, :].set(seg_prod)
+    return out
 
 
 def segmented_mm(

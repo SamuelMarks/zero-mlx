@@ -1,4 +1,4 @@
-"""Data types and type-checking helpers for zero_mlx."""
+"""Data types and type-checking helpers for zero_mlx, backed by Tier-0 `ml_switcheroo_types`."""
 
 from __future__ import annotations
 
@@ -6,56 +6,95 @@ from enum import Enum
 from typing import Union
 
 from ml_switcheroo_compiler.core.dtype import DType as SwitcherooDType
-from ml_switcheroo_ir.typeclasses import Err, Ok, Result
+from ml_switcheroo_types import (
+    DTYPE_COMPLEX_FLOATING,
+    DTYPE_EQ,
+    DTYPE_FLOATING,
+    DTYPE_HASH,
+    DTYPE_INTEGER,
+    DTYPE_ORD,
+    DTYPE_PRETTY,
+    DTYPE_PYTHON_EMIT,
+    DTYPE_SIGNED_INTEGER,
+    DTYPE_STR_CODEC,
+    DTYPE_UNSIGNED_INTEGER,
+    Codec,
+    CodecError,
+    DType as Tier0DType,
+    Eq,
+    Err,
+    HashableWitness,
+    Ok,
+    Ord,
+    Pretty,
+    Result,
+    contramap_eq,
+    contramap_hash,
+    contramap_ord,
+    parse_dtype_result,
+)
 
 from zero_mlx._errors import DTypeResolutionFault, ZeroMlxDomainError, raise_mlx_boundary
 
 
 class DType(Enum):
-    """Enumeration of MLX numeric and boolean data types."""
+    """Enumeration of MLX numeric and boolean data types backed by Tier-0 `ml_switcheroo_types.DType`."""
 
-    float32 = "float32"
-    float16 = "float16"
-    bfloat16 = "bfloat16"
-    float64 = "float64"
-    complex64 = "complex64"
-    complex128 = "complex128"
-    int64 = "int64"
-    int32 = "int32"
-    int16 = "int16"
-    int8 = "int8"
-    uint64 = "uint64"
-    uint32 = "uint32"
-    uint16 = "uint16"
-    uint8 = "uint8"
-    bool_ = "bool"
+    float32 = Tier0DType.float32.value
+    float16 = Tier0DType.float16.value
+    bfloat16 = Tier0DType.bfloat16.value
+    float64 = Tier0DType.float64.value
+    complex64 = Tier0DType.complex64.value
+    complex128 = Tier0DType.complex128.value
+    int64 = Tier0DType.int64.value
+    int32 = Tier0DType.int32.value
+    int16 = Tier0DType.int16.value
+    int8 = Tier0DType.int8.value
+    uint64 = Tier0DType.uint64.value
+    uint32 = Tier0DType.uint32.value
+    uint16 = Tier0DType.uint16.value
+    uint8 = Tier0DType.uint8.value
+    bool_ = Tier0DType.bool.value
+
+    def to_tier0(self) -> Tier0DType:
+        """Project this MLX `DType` onto its canonical Tier-0 `ml_switcheroo_types.DType`.
+
+        Returns:
+            Corresponding Tier-0 `DType` enum member.
+
+        """
+        return Tier0DType(self.value)
+
+    @classmethod
+    def from_tier0(cls, tier0_dt: Tier0DType) -> Result[DTypeResolutionFault, DType]:
+        """Project a Tier-0 `ml_switcheroo_types.DType` totally into an MLX `DType`.
+
+        Args:
+            tier0_dt: Canonical Tier-0 `DType` member.
+
+        Returns:
+            `Ok(DType)` for the 15 MLX data types, else `Err(DTypeResolutionFault)`.
+
+        """
+        mapped = _TIER0_TO_MLX_DTYPE.get(tier0_dt)
+        if mapped is not None:
+            return Ok(mapped)
+        return Err(
+            DTypeResolutionFault(
+                raw_input=tier0_dt.value,
+                reason=f"Tier-0 DType {tier0_dt.value!r} is not supported by MLX",
+            )
+        )
 
     @property
     def size(self) -> int:
-        """Return the size of the data type in bytes.
+        """Return the size of the data type in bytes via Tier-0 `itemsize`.
 
         Returns:
             Number of bytes per element for this data type.
 
         """
-        sizes: dict[str, int] = {
-            "float32": 4,
-            "float16": 2,
-            "bfloat16": 2,
-            "float64": 8,
-            "complex64": 8,
-            "complex128": 16,
-            "int64": 8,
-            "int32": 4,
-            "int16": 2,
-            "int8": 1,
-            "uint64": 8,
-            "uint32": 4,
-            "uint16": 2,
-            "uint8": 1,
-            "bool": 1,
-        }
-        return sizes[self.value]
+        return int(self.to_tier0().itemsize)
 
     def __repr__(self) -> str:
         """Return the official string representation of the MLX data type.
@@ -64,7 +103,7 @@ class DType(Enum):
             String formatted as `mlx.core.<dtype>`.
 
         """
-        return f"mlx.core.{self.value}"
+        return DTYPE_PYTHON_EMIT.emit_python(self.to_tier0(), "mlx.core")
 
     def __str__(self) -> str:
         """Return the human-readable string representation of the MLX data type.
@@ -73,7 +112,10 @@ class DType(Enum):
             String formatted as `mlx.core.<dtype>`.
 
         """
-        return f"mlx.core.{self.value}"
+        return DTYPE_PYTHON_EMIT.emit_python(self.to_tier0(), "mlx.core")
+
+
+_TIER0_TO_MLX_DTYPE: dict[Tier0DType, DType] = {dt.to_tier0(): dt for dt in DType}
 
 
 class DtypeCategory(Enum):
@@ -130,16 +172,20 @@ DTypeInput = Union[
 DTypeLike = DTypeInput
 
 _FLOATING_DTYPES: frozenset[DType] = frozenset(
-    {DType.float16, DType.bfloat16, DType.float32, DType.float64}
+    _TIER0_TO_MLX_DTYPE[dt] for dt in DTYPE_FLOATING if dt in _TIER0_TO_MLX_DTYPE
 )
-_COMPLEX_DTYPES: frozenset[DType] = frozenset({DType.complex64, DType.complex128})
+_COMPLEX_DTYPES: frozenset[DType] = frozenset(
+    _TIER0_TO_MLX_DTYPE[dt] for dt in DTYPE_COMPLEX_FLOATING if dt in _TIER0_TO_MLX_DTYPE
+)
 _SIGNED_INT_DTYPES: frozenset[DType] = frozenset(
-    {DType.int8, DType.int16, DType.int32, DType.int64}
+    _TIER0_TO_MLX_DTYPE[dt] for dt in DTYPE_SIGNED_INTEGER if dt in _TIER0_TO_MLX_DTYPE
 )
 _UNSIGNED_INT_DTYPES: frozenset[DType] = frozenset(
-    {DType.uint8, DType.uint16, DType.uint32, DType.uint64}
+    _TIER0_TO_MLX_DTYPE[dt] for dt in DTYPE_UNSIGNED_INTEGER if dt in _TIER0_TO_MLX_DTYPE
 )
-_INTEGER_DTYPES: frozenset[DType] = _SIGNED_INT_DTYPES | _UNSIGNED_INT_DTYPES
+_INTEGER_DTYPES: frozenset[DType] = frozenset(
+    _TIER0_TO_MLX_DTYPE[dt] for dt in DTYPE_INTEGER if dt in _TIER0_TO_MLX_DTYPE
+)
 _INEXACT_DTYPES: frozenset[DType] = _FLOATING_DTYPES | _COMPLEX_DTYPES
 _NUMBER_DTYPES: frozenset[DType] = _INTEGER_DTYPES | _INEXACT_DTYPES
 _ALL_DTYPES: frozenset[DType] = _NUMBER_DTYPES | frozenset({DType.bool_})
@@ -171,22 +217,19 @@ def resolve_dtype_result(
     """Resolve a dtype-like input value totally into `Result[ZeroMlxDomainError, DType]`.
 
     Args:
-        dtype: Input dtype specification (DType, SwitcherooDType, str, Python type, or None).
+        dtype: Input dtype specification (DType, Tier0DType, str, Python type, or None).
         default: Default `DType` to return when `dtype` is None.
 
     Returns:
-        `Ok(DType)` on valid resolution, or `Err(DTypeResolutionFault)` on unknown dtype strings.
+        `Ok(DType)` on valid resolution, or `Err(DTypeResolutionFault)` on unknown/unsupported dtypes.
 
     """
     if dtype is None:
         return Ok(default)
     if isinstance(dtype, DType):
         return Ok(dtype)
-    if isinstance(dtype, SwitcherooDType):
-        try:
-            return Ok(to_mlx_dtype(dtype))
-        except ValueError as exc:
-            return Err(DTypeResolutionFault(raw_input=dtype.value, reason=str(exc)))
+    if isinstance(dtype, Tier0DType):
+        return DType.from_tier0(dtype)
     if dtype is bool:
         return Ok(DType.bool_)
     if dtype is int:
@@ -204,21 +247,18 @@ def resolve_dtype_result(
         }
         return Ok(cat_defaults.get(dtype, DType.int32))
 
-    val: str = str(dtype)
-    val = val[len("mlx.core.") :] if val.startswith("mlx.core.") else val
-    if val in ("bool", "bool_"):
-        return Ok(DType.bool_)
-    try:
-        return Ok(DType(val))
-    except ValueError as exc:
-        return Err(DTypeResolutionFault(raw_input=val, reason=str(exc)))
+    raw_str: str = str(dtype)
+    parsed = parse_dtype_result(raw_str)
+    if isinstance(parsed, Err):
+        return Err(DTypeResolutionFault(raw_input=raw_str, reason=parsed.error.reason))
+    return DType.from_tier0(parsed.value)
 
 
 def resolve_dtype(dtype: DTypeInput, default: DType = DType.float32) -> DType:
     """Resolve a dtype-like input value into a concrete `DType` enum member.
 
     Args:
-        dtype: Input dtype specification (DType, SwitcherooDType, str, Python type, or None).
+        dtype: Input dtype specification (DType, Tier0DType, str, Python type, or None).
         default: Default `DType` to return when `dtype` is None.
 
     Returns:
@@ -232,23 +272,22 @@ def resolve_dtype(dtype: DTypeInput, default: DType = DType.float32) -> DType:
 
 
 def to_switcheroo_dtype(dtype: DTypeInput) -> SwitcherooDType:
-    """Convert an MLX `DType` or dtype-like object to `ml_switcheroo_compiler.core.dtype.DType`.
+    """Convert an MLX `DType` or dtype-like object to Tier-0 / compiler `DType`.
 
     Args:
         dtype: The MLX data type to convert.
 
     Returns:
-        The corresponding `SwitcherooDType` enum member.
+        The corresponding `SwitcherooDType` (`Tier0DType`) enum member.
 
     """
     if isinstance(dtype, SwitcherooDType):
         return dtype
-    resolved: DType = resolve_dtype(dtype)
-    return SwitcherooDType(resolved.value)
+    return resolve_dtype(dtype).to_tier0()
 
 
 def to_mlx_dtype(dtype: SwitcherooDType | DType | str) -> DType:
-    """Convert an `ml_switcheroo_compiler` dtype or string to an MLX `DType`.
+    """Convert a Tier-0 / compiler `DType` or string to an MLX `DType`.
 
     Args:
         dtype: The compiler `SwitcherooDType`, `DType`, or string name.
@@ -256,15 +295,13 @@ def to_mlx_dtype(dtype: SwitcherooDType | DType | str) -> DType:
     Returns:
         The corresponding MLX `DType` enum member.
 
+    Raises:
+        ValueError: If `dtype` is not supported by MLX.
+
     """
     if isinstance(dtype, DType):
         return dtype
-    val: str = dtype.value if isinstance(dtype, SwitcherooDType) else str(dtype)
-    if val.startswith("mlx.core."):
-        val = val[len("mlx.core.") :]
-    if val in ("bool", "bool_"):
-        return DType.bool_
-    return DType(val)
+    return raise_mlx_boundary(resolve_dtype_result(dtype))
 
 
 def _category_dtypes(
@@ -291,15 +328,16 @@ def _category_dtypes(
         return _FLOATING_DTYPES
     if cat is complex:
         return _COMPLEX_DTYPES
+    if isinstance(cat, SwitcherooDType):
+        resolved_sw = DType.from_tier0(cat)
+        return frozenset({resolved_sw.value}) if isinstance(resolved_sw, Ok) else frozenset()
     if isinstance(cat, str):
         clean: str = cat[len("mlx.core.") :] if cat.startswith("mlx.core.") else cat
         if clean in _CATEGORY_MAP:
             return _CATEGORY_MAP[clean]
-        try:
-            return frozenset({DType(clean)})
-        except ValueError:
-            return frozenset()
-    return frozenset({to_mlx_dtype(cat)}) if isinstance(cat, SwitcherooDType) else frozenset()
+        resolved_str = resolve_dtype_result(clean)
+        return frozenset({resolved_str.value}) if isinstance(resolved_str, Ok) else frozenset()
+    return frozenset()
 
 
 def issubdtype(arg1: DTypeInput, arg2: DTypeInput) -> bool:
@@ -390,3 +428,109 @@ def promote_dtypes(dt1: DType, dt2: DType) -> DType:
     idx1: int = _PROMOTION_ORDER.index(dt1)
     idx2: int = _PROMOTION_ORDER.index(dt2)
     return _PROMOTION_ORDER[max(idx1, idx2)]
+
+
+def _encode_mlx_dtype_str(dt: DType) -> str:
+    """Encode an MLX `DType` into its canonical wire string via Tier-0 `DTYPE_STR_CODEC`.
+
+    Args:
+        dt: MLX `DType` member.
+
+    Returns:
+        Canonical lowercase wire string.
+
+    """
+    return DTYPE_STR_CODEC.encode(dt.to_tier0())
+
+
+def _decode_mlx_dtype_str(wire: str) -> Result[CodecError, DType]:
+    """Decode a wire string into an MLX `DType` via Tier-0 `DTYPE_STR_CODEC`.
+
+    Args:
+        wire: Wire data type string.
+
+    Returns:
+        `Ok(DType)` on valid MLX data type string, else `Err(CodecError)`.
+
+    """
+    decoded = DTYPE_STR_CODEC.decode(wire)
+    if isinstance(decoded, Err):
+        return decoded
+    projected = DType.from_tier0(decoded.value)
+    if isinstance(projected, Ok):
+        return Ok(projected.value)
+    return Err(
+        CodecError(
+            path=("dtype",),
+            expected="MLX numeric or boolean DType",
+            actual_description=wire,
+            message=projected.error.reason,
+        )
+    )
+
+
+MLX_TIER0_DTYPE_EQ: Eq[DType] = contramap_eq(DTYPE_EQ, DType.to_tier0)
+MLX_TIER0_DTYPE_ORD: Ord[DType] = contramap_ord(DTYPE_ORD, DType.to_tier0)
+MLX_TIER0_DTYPE_HASH: HashableWitness[DType] = contramap_hash(DTYPE_HASH, DType.to_tier0)
+MLX_TIER0_DTYPE_PRETTY: Pretty[DType] = Pretty(render=lambda dt: DTYPE_PRETTY.render(dt.to_tier0()))
+MLX_TIER0_DTYPE_STR_CODEC: Codec[str, DType] = Codec(
+    encode=_encode_mlx_dtype_str,
+    decode=_decode_mlx_dtype_str,
+)
+
+__all__ = [
+    "DTYPE_COMPLEX_FLOATING",
+    "DTYPE_EQ",
+    "DTYPE_FLOATING",
+    "DTYPE_HASH",
+    "DTYPE_INTEGER",
+    "DTYPE_ORD",
+    "DTYPE_PRETTY",
+    "DTYPE_PYTHON_EMIT",
+    "DTYPE_SIGNED_INTEGER",
+    "DTYPE_STR_CODEC",
+    "DTYPE_UNSIGNED_INTEGER",
+    "DType",
+    "DTypeInput",
+    "DTypeLike",
+    "Dtype",
+    "DtypeCategory",
+    "MLX_TIER0_DTYPE_EQ",
+    "MLX_TIER0_DTYPE_HASH",
+    "MLX_TIER0_DTYPE_ORD",
+    "MLX_TIER0_DTYPE_PRETTY",
+    "MLX_TIER0_DTYPE_STR_CODEC",
+    "SwitcherooDType",
+    "Tier0DType",
+    "bfloat16",
+    "bool_",
+    "complex128",
+    "complex64",
+    "complexfloating",
+    "float16",
+    "float32",
+    "float64",
+    "floating",
+    "generic",
+    "inexact",
+    "int16",
+    "int32",
+    "int64",
+    "int8",
+    "integer",
+    "isdtype",
+    "issubdtype",
+    "number",
+    "parse_dtype_result",
+    "promote_dtypes",
+    "resolve_dtype",
+    "resolve_dtype_result",
+    "signedinteger",
+    "to_mlx_dtype",
+    "to_switcheroo_dtype",
+    "uint16",
+    "uint32",
+    "uint64",
+    "uint8",
+    "unsignedinteger",
+]

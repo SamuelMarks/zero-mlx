@@ -1,4 +1,4 @@
-"""Unit and algebraic law tests for `zero_mlx._errors`, `_narrow`, `_contracts`, `export`, and MLX v0.32.5 APIs."""
+"""Unit and algebraic law tests for `zero_mlx._errors`, `_narrow`, `_contracts`, `export`, and MLX v0.33.0 APIs."""
 
 from __future__ import annotations
 
@@ -372,13 +372,13 @@ def test_typeclass_witnesses_and_dialect_contract_laws() -> None:
 
 
 def test_export_archive_codec_and_v0325_features(tmp_path: pathlib.Path) -> None:
-    """Verify `EXPORT_ARCHIVE_JSON_CODEC` branches, complex/const exports, and MLX v0.32.5 APIs.
+    """Verify `EXPORT_ARCHIVE_JSON_CODEC` branches, complex/const exports, and MLX v0.33.0 APIs.
 
     Args:
         tmp_path: Pytest temporary directory fixture.
 
     """
-    assert mx.__version__ == "0.32.5"
+    assert mx.__version__ == "0.33.0"
     assert mx.core.__version__ == mx.__version__
 
     data = array([1.0, 2.0, 3.0, 4.0], dtype=mx.float32)

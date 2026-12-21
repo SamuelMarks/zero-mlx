@@ -9,7 +9,6 @@ from typing import Mapping, Sequence, TypeVar
 from ml_switcheroo_compiler import (
     CheckedIso,
     CompilerDomainError,
-    ConvKernelLayout,
     DialectEqualityWitnesses,
     DialectLawSamples,
     FrontendDialectContract,
@@ -19,8 +18,6 @@ from ml_switcheroo_compiler import (
     InvariantViolationFault,
     RNGDisciplineWitness,
     ShapeDTypeFault,
-    SpatialLayout,
-    StateParadigm,
     Tensor,
     verify_frontend_dialect_laws,
 )
@@ -59,11 +56,13 @@ from ml_switcheroo_ir.typeclasses import (
 )
 
 from zero_mlx._narrow import SymbolicDim
-from zero_mlx._types import PyTree
+from zero_mlx._types import ConvKernelLayout, PyTree, SpatialLayout, StateParadigm
 from zero_mlx.array import array
-from zero_mlx.device import Device, DeviceType
+from zero_mlx.device import MLX_TIER0_DEVICE_EQ, MLX_TIER0_DEVICE_HASH, Device, DeviceType
 from zero_mlx.dtypes import (
     _PROMOTION_ORDER,
+    MLX_TIER0_DTYPE_EQ,
+    MLX_TIER0_DTYPE_HASH,
     DType,
     promote_dtypes,
     to_mlx_dtype,
@@ -131,12 +130,9 @@ def _compiler_tensor_exact_eq(lhs: Tensor, rhs: Tensor) -> bool:
     return array(lhs).tolist() == array(rhs).tolist()
 
 
-MLX_DTYPE_EQ: Eq[DType] = Eq(eq=lambda lhs, rhs: lhs == rhs)
+MLX_DTYPE_EQ: Eq[DType] = MLX_TIER0_DTYPE_EQ
 MLX_DTYPE_ORD: Ord[DType] = Ord(eq_witness=MLX_DTYPE_EQ, compare=_dtype_compare)
-MLX_DTYPE_HASH: HashableWitness[DType] = HashableWitness(
-    eq_witness=MLX_DTYPE_EQ,
-    hash_value=lambda dt: hash(dt.value),
-)
+MLX_DTYPE_HASH: HashableWitness[DType] = MLX_TIER0_DTYPE_HASH
 MLX_DTYPE_PRETTY: Pretty[DType] = Pretty(render=repr)
 
 MLX_DTYPE_PROMOTION_SEMIGROUP: Semigroup[DType] = Semigroup(combine=promote_dtypes)
@@ -145,11 +141,8 @@ MLX_DTYPE_PROMOTION_MONOID: Monoid[DType] = Monoid(
     semigroup=MLX_DTYPE_PROMOTION_SEMIGROUP,
 )
 
-MLX_DEVICE_EQ: Eq[Device] = Eq(eq=lambda lhs, rhs: lhs.type == rhs.type and lhs.index == rhs.index)
-MLX_DEVICE_HASH: HashableWitness[Device] = HashableWitness(
-    eq_witness=MLX_DEVICE_EQ,
-    hash_value=hash,
-)
+MLX_DEVICE_EQ: Eq[Device] = MLX_TIER0_DEVICE_EQ
+MLX_DEVICE_HASH: HashableWitness[Device] = MLX_TIER0_DEVICE_HASH
 MLX_DEVICE_PRETTY: Pretty[Device] = Pretty(render=repr)
 
 MLX_ARRAY_EQ: Eq[array] = Eq(eq=_array_exact_eq)

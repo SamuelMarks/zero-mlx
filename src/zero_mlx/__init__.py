@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__: str = "0.32.5"
+__version__: str = "0.33.0"
 
 import math
 import os as _os
@@ -239,6 +239,7 @@ from zero_mlx.ops import (
     gather_mm,
     greater,
     greater_equal,
+    grouped_mm,
     hadamard_transform,
     hamming,
     hanning,
@@ -308,6 +309,7 @@ from zero_mlx.ops import (
     segmented_mm,
     sigmoid,
     sign,
+    signbit,
     sin,
     sinh,
     slice,
@@ -524,6 +526,7 @@ __all__ = [
     "grad",
     "greater",
     "greater_equal",
+    "grouped_mm",
     "gumbel",
     "hadamard_transform",
     "hamming",
@@ -646,6 +649,7 @@ __all__ = [
     "set_wired_limit",
     "sigmoid",
     "sign",
+    "signbit",
     "signedinteger",
     "sin",
     "sinh",

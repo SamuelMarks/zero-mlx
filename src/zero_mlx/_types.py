@@ -1,15 +1,35 @@
-"""Strict shared type definitions and protocols for zero_mlx."""
+"""Strict shared type definitions and protocols for zero_mlx, unified onto Tier-0 `ml_switcheroo_types`."""
 
 from __future__ import annotations
 
 from types import EllipsisType
 from typing import TYPE_CHECKING, Literal, Mapping, Protocol, Sequence, Union, runtime_checkable
 
+from ml_switcheroo_types import (
+    CanonicalAxisIndex,
+    ConvKernelLayout,
+    NonNegativeFloat,
+    PyTreeNodeTypeclass,
+    SeedU32,
+    SpatialLayout,
+    StateParadigm,
+    TreeDef,
+    UnitIntervalFloat,
+    ValidatedShape,
+    parse_canonical_axis,
+    validate_concrete_shape,
+)
+
 from zero_mlx.device import Device, DeviceType, Stream, StreamOrDeviceInput
 from zero_mlx.dtypes import DType, DTypeInput, DtypeCategory
 
 if TYPE_CHECKING:
     from zero_mlx.array import array
+
+MLX_SPATIAL_LAYOUT: SpatialLayout = SpatialLayout.NHWC
+MLX_CONV_KERNEL_LAYOUT: ConvKernelLayout = ConvKernelLayout.OHWI
+MLX_STATE_PARADIGM: StateParadigm = StateParadigm.TREE_MODULE
+TREE_MODULE: StateParadigm = StateParadigm.TREE_MODULE
 
 Scalar = Union[int, float, bool, complex]
 NestedSequence = Sequence[Union[Scalar, "NestedSequence"]]
@@ -136,27 +156,46 @@ ConvPadding = Union[int, tuple[int, ...], str]
 
 __all__ = [
     "ArrayInput",
+    "ArrayProtocol",
     "AxesLike",
+    "CanonicalAxisIndex",
+    "ConvKernelLayout",
     "ConvPadding",
     "DLPackCapsule",
     "DLPackConvertible",
     "DType",
     "DTypeLike",
-    "DtypeCategory",
     "Device",
     "DeviceType",
+    "DtypeCategory",
+    "ExternalDTypeProtocol",
     "IndexElement",
     "IndexLike",
+    "IntSlice",
     "LossReduction",
+    "MLX_CONV_KERNEL_LAYOUT",
+    "MLX_SPATIAL_LAYOUT",
+    "MLX_STATE_PARADIGM",
     "MlxArrayConvertible",
     "NestedArraySequence",
     "NestedSequence",
+    "NonNegativeFloat",
     "PadMode",
     "ParameterTree",
     "PyTree",
+    "PyTreeNodeTypeclass",
     "QuantizationMode",
     "Scalar",
+    "SeedU32",
     "ShapeLike",
+    "SpatialLayout",
+    "StateParadigm",
     "Stream",
     "StreamOrDevice",
+    "TREE_MODULE",
+    "TreeDef",
+    "UnitIntervalFloat",
+    "ValidatedShape",
+    "parse_canonical_axis",
+    "validate_concrete_shape",
 ]

@@ -15,7 +15,7 @@ from zero_mlx._narrow import (
     require_tensor_pair,
     require_tensor_triple,
 )
-from zero_mlx._types import ArrayInput, AxesLike, StreamOrDevice
+from zero_mlx._types import ArrayInput, AxesLike, DTypeLike, StreamOrDevice
 from zero_mlx.array import array
 from zero_mlx.dtypes import DType, float32, int32
 
@@ -69,30 +69,32 @@ def norm(
 
 
 def matrix_norm(
-    a: ArrayInput,
+    x: ArrayInput = 0.0,
     ord: int | float | str | None = "fro",
     axis: tuple[int, int] = (-2, -1),
     keepdims: bool = False,
     *,
+    a: ArrayInput | None = None,
     stream: StreamOrDevice = None,
 ) -> array:
     """Compute the matrix norm of a 2D (or batched 2D) array.
 
     Args:
-        a: Input array with at least 2 dimensions.
+        x: Input array with at least 2 dimensions.
         ord: Order of the matrix norm (`'fro'`, `'nuc'`, `1`, `-1`, `2`, `-2`, `inf`, `-inf`).
         axis: 2-tuple of axes specifying the 2D matrices.
         keepdims: Whether to retain reduced dimensions of size 1.
+        a: Optional alias for `x` matching `mlx.core.matrix_norm`.
         stream: Optional execution stream or device.
 
     Returns:
         Matrix norm `array`.
 
     Raises:
-        ValueError: If `a` has fewer than 2 dimensions or `ord` is invalid.
+        ValueError: If the input array has fewer than 2 dimensions or `ord` is invalid.
 
     """
-    arr = _as_array(a)
+    arr = _as_array(a if a is not None else x)
     if arr.ndim < 2 or len(axis) != 2:
         raise ValueError("matrix_norm requires at least a 2D array and a 2-tuple axis")
     import zero_mlx.ops as _ops
@@ -666,11 +668,222 @@ def slogdet(a: ArrayInput, *, stream: StreamOrDevice = None) -> tuple[array, arr
     return (array(sign_t, dtype=out_dt), array(logdet_t, dtype=out_dt))
 
 
+def vector_norm(
+    x: ArrayInput,
+    *,
+    axis: AxesLike = None,
+    keepdims: bool = False,
+    ord: int | float = 2,
+    stream: StreamOrDevice = None,
+) -> array:
+    """Compute the vector norm of an array along `axis`.
+
+    Args:
+        x: Input array.
+        axis: Axis or sequence of axes along which to compute vector norms (`None` reduces all elements).
+        keepdims: If True, retain reduced axes with size one.
+        ord: Order of the vector norm (`2`, `1`, `0`, `inf`, `-inf`, or real float).
+        stream: Optional execution stream or device.
+
+    Returns:
+        Vector norm `array`.
+
+    """
+    import zero_mlx.ops as _ops
+
+    arr = _as_array(x)
+    axis_arg: int | tuple[int, ...] | None = (
+        None if axis is None else (axis if isinstance(axis, int) else tuple(int(i) for i in axis))
+    )
+    mag = _ops.abs(arr, stream=stream).astype(
+        arr.dtype
+        if arr.dtype in (DType.float16, DType.bfloat16, DType.float32, DType.float64)
+        else float32
+    )
+    if ord == 2:
+        return _ops.sqrt(
+            _ops.sum(
+                _ops.square(mag, stream=stream), axis=axis_arg, keepdims=keepdims, stream=stream
+            ),
+            stream=stream,
+        )
+    if ord == 1:
+        return _ops.sum(mag, axis=axis_arg, keepdims=keepdims, stream=stream)
+    if ord == 0:
+        nz = _ops.not_equal(mag, 0.0, stream=stream).astype(mag.dtype)
+        return _ops.sum(nz, axis=axis_arg, keepdims=keepdims, stream=stream)
+    if ord == float("inf"):
+        return _ops.max(mag, axis=axis_arg, keepdims=keepdims, stream=stream)
+    if ord == float("-inf"):
+        return _ops.min(mag, axis=axis_arg, keepdims=keepdims, stream=stream)
+    ord_f = float(ord)
+    powered = _ops.power(mag, ord_f, stream=stream)
+    summed = _ops.sum(powered, axis=axis_arg, keepdims=keepdims, stream=stream)
+    return _ops.power(summed, 1.0 / ord_f, stream=stream)
+
+
+def diagonal(
+    a: ArrayInput,
+    *,
+    offset: int = 0,
+    stream: StreamOrDevice = None,
+) -> array:
+    """Extract the diagonal along the last two axes of `a`.
+
+    Args:
+        a: Input array with at least two dimensions.
+        offset: Offset from the main diagonal.
+        stream: Optional execution stream or device.
+
+    Returns:
+        Selected diagonals `array` along the last axis.
+
+    Raises:
+        ValueError: If `a` has fewer than 2 dimensions.
+
+    """
+    import zero_mlx.ops as _ops
+
+    arr = _as_array(a)
+    if arr.ndim < 2:
+        raise ValueError("linalg.diagonal requires an array with at least 2 dimensions")
+    return _ops.diagonal(arr, offset=offset, axis1=-2, axis2=-1, stream=stream)
+
+
+def trace(
+    a: ArrayInput,
+    *,
+    offset: int = 0,
+    dtype: DTypeLike = None,
+    stream: StreamOrDevice = None,
+) -> array:
+    """Sum the diagonal along the last two axes of `a`.
+
+    Args:
+        a: Input array with at least two dimensions.
+        offset: Offset from the main diagonal.
+        dtype: Optional data type of the returned sum.
+        stream: Optional execution stream or device.
+
+    Returns:
+        Diagonal trace sum `array`.
+
+    Raises:
+        ValueError: If `a` has fewer than 2 dimensions.
+
+    """
+    import zero_mlx.ops as _ops
+
+    arr = _as_array(a)
+    if arr.ndim < 2:
+        raise ValueError("linalg.trace requires an array with at least 2 dimensions")
+    return _ops.trace(arr, offset=offset, axis1=-2, axis2=-1, dtype=dtype, stream=stream)
+
+
+def matmul(a: ArrayInput, b: ArrayInput, *, stream: StreamOrDevice = None) -> array:
+    """Perform matrix multiplication of `a` and `b` (`mlx.core.linalg.matmul` alias).
+
+    Args:
+        a: First input array.
+        b: Second input array.
+        stream: Optional execution stream or device.
+
+    Returns:
+        Matrix product `array`.
+
+    """
+    import zero_mlx.ops as _ops
+
+    return _ops.matmul(a, b, stream=stream)
+
+
+def matrix_transpose(a: ArrayInput, *, stream: StreamOrDevice = None) -> array:
+    """Transpose the last two dimensions of `a` (`mlx.core.linalg.matrix_transpose` alias).
+
+    Args:
+        a: Input array with at least two dimensions.
+        stream: Optional execution stream or device.
+
+    Returns:
+        Matrix-transposed `array`.
+
+    """
+    import zero_mlx.ops as _ops
+
+    return _ops.matrix_transpose(a, stream=stream)
+
+
+def outer(a: ArrayInput, b: ArrayInput, *, stream: StreamOrDevice = None) -> array:
+    """Compute the outer product of two arrays (`mlx.core.linalg.outer` alias).
+
+    Args:
+        a: First input array.
+        b: Second input array.
+        stream: Optional execution stream or device.
+
+    Returns:
+        Outer product `array`.
+
+    """
+    import zero_mlx.ops as _ops
+
+    return _ops.outer(a, b, stream=stream)
+
+
+def tensordot(
+    a: ArrayInput,
+    b: ArrayInput,
+    axes: int | Sequence[Sequence[int]] = 2,
+    *,
+    stream: StreamOrDevice = None,
+) -> array:
+    """Compute the tensor dot product along `axes` (`mlx.core.linalg.tensordot` alias).
+
+    Args:
+        a: First input array.
+        b: Second input array.
+        axes: Number of axes or pair of axis sequences to contract over.
+        stream: Optional execution stream or device.
+
+    Returns:
+        Tensor dot product `array`.
+
+    """
+    import zero_mlx.ops as _ops
+
+    return _ops.tensordot(a, b, axes=axes, stream=stream)
+
+
+def vecdot(
+    a: ArrayInput,
+    b: ArrayInput,
+    axis: int = -1,
+    *,
+    stream: StreamOrDevice = None,
+) -> array:
+    """Compute the vector dot product along `axis` (`mlx.core.linalg.vecdot` alias).
+
+    Args:
+        a: First input array.
+        b: Second input array.
+        axis: Axis over which to compute the dot product.
+        stream: Optional execution stream or device.
+
+    Returns:
+        Vector dot product `array`.
+
+    """
+    import zero_mlx.ops as _ops
+
+    return _ops.vecdot(a, b, axis=axis, stream=stream)
+
+
 __all__ = [
     "cholesky",
     "cholesky_inv",
     "cross",
     "det",
+    "diagonal",
     "eig",
     "eigh",
     "eigvals",
@@ -679,13 +892,20 @@ __all__ = [
     "lu",
     "lu_factor",
     "lu_solve",
+    "matmul",
     "matrix_norm",
+    "matrix_transpose",
     "norm",
+    "outer",
     "pinv",
     "qr",
     "slogdet",
     "solve",
     "solve_triangular",
     "svd",
+    "tensordot",
+    "trace",
     "tri_inv",
+    "vecdot",
+    "vector_norm",
 ]

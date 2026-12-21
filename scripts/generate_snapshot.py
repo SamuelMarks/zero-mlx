@@ -1,32 +1,99 @@
 #!/usr/bin/env python3
-"""Snapshot generator grounded in ml-switcheroo-ir GhostRef and ml-ecosystem-snapshots v0.0.9."""
+"""Thin delegation wrapper to `ml-ecosystem-snapshots` (`v0.0.11`, `mlx_v0.33.0.json`) with zero local JSON writes."""
 
 from __future__ import annotations
 
 import argparse
-import json
 import os
-from typing import Sequence
+import pathlib
+import sys
+from typing import Mapping, Sequence
 
+from ml_ecosystem_snapshots import (
+    EnvelopeValidPhase,
+    ProvenSnapshot,
+    SnapshotDomainError,
+    extract_snapshot,
+    format_snapshot_error,
+)
 from ml_ecosystem_snapshots.cli.resolver import resolve_snapshot_path
 from ml_ecosystem_snapshots.frameworks.mlx import collect_api
-from ml_switcheroo_ir.schema.ghost import GhostRef, SemanticTier
-from ml_switcheroo_ir.typeclasses import Ok
+from ml_switcheroo_types import Err, GhostRef, JsonValue, Ok, Result, SemanticTier
+from pydantic import TypeAdapter
+
+DEFAULT_SNAPSHOT_NAME: str = "mlx_v0.33.0.json"
+_JSON_ADAPTER: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
+
+
+def _is_stale_user_cache(path: str) -> bool:
+    """Return True if `path` points inside a user `~/.cache/ml_ecosystem_snapshots` directory.
+
+    Args:
+        path: Candidate filesystem path to inspect.
+
+    Returns:
+        True when `path` resides under `.cache/ml_ecosystem_snapshots`, False otherwise.
+
+    """
+    norm = os.path.abspath(os.path.expanduser(path)).replace("\\", "/")
+    return "/.cache/ml_ecosystem_snapshots" in norm
+
+
+def resolve_packaged_mlx_snapshot_path(
+    snapshot_path: str | None = None,
+    snapshot_name: str = DEFAULT_SNAPSHOT_NAME,
+) -> str | None:
+    """Resolve `mlx_v0.33.0.json` directly from the installed `ml_ecosystem_snapshots` package FIRST.
+
+    Never falls back to a local `zero-mlx` JSON file or stale `~/.cache/ml_ecosystem_snapshots/` files.
+
+    Args:
+        snapshot_path: Optional explicit file path override (used only when passed explicitly).
+        snapshot_name: Packaged snapshot filename or stem (defaults to `'mlx_v0.33.0.json'`).
+
+    Returns:
+        Absolute path to the resolved snapshot JSON inside `ml_ecosystem_snapshots`, or `None` if absent.
+
+    """
+    if snapshot_path is not None:
+        return os.path.abspath(snapshot_path) if os.path.isfile(snapshot_path) else None
+
+    resolved = resolve_snapshot_path(snapshot_name)
+    if isinstance(resolved, Ok) and not _is_stale_user_cache(resolved.value):
+        return os.path.abspath(resolved.value)
+    return None
+
+
+def extract_live_mlx_snapshot(
+    framework_name: str = "mlx",
+    include_nonpublic: bool = False,
+) -> Result[SnapshotDomainError, ProvenSnapshot[EnvelopeValidPhase]]:
+    """Delegate live API introspection directly to `ml_ecosystem_snapshots.extract_snapshot`.
+
+    Args:
+        framework_name: Target framework identifier registered in `ml_ecosystem_snapshots` (default `'mlx'`).
+        include_nonpublic: Whether to include private/non-public API symbols.
+
+    Returns:
+        `Ok(ProvenSnapshot[EnvelopeValidPhase])` if installed locally, else `Err(SnapshotDomainError)`.
+
+    """
+    return extract_snapshot(framework_name, include_nonpublic=include_nonpublic)
 
 
 def collect_ghost_snapshot(
     include_nonpublic: bool = False,
-) -> dict[str, list[dict[str, str | bool | list[str] | None]]]:
-    """Collect live MLX API definitions across all semantic tiers using GhostRef.
+) -> dict[str, list[dict[str, str | bool | None]]]:
+    """Collect live MLX API definitions across all semantic tiers using `GhostRef`.
 
     Args:
         include_nonpublic: Whether to include private/non-public API symbols.
 
     Returns:
-        Dictionary mapping semantic tier category names to serialized GhostRef dictionaries.
+        Dictionary mapping semantic tier category names to serialized `GhostRef` summaries.
 
     """
-    categories: dict[str, list[dict[str, str | bool | list[str] | None]]] = {}
+    categories: dict[str, list[dict[str, str | bool | None]]] = {}
     for tier in (
         SemanticTier.ACTIVATION,
         SemanticTier.ARRAY_API,
@@ -48,137 +115,209 @@ def collect_ghost_snapshot(
     return categories
 
 
-def _resolve_snapshot_candidates(
-    cache_path: str | None = None,
-    snapshot_name: str = "mlx_v0.32.5",
-) -> list[str]:
-    """Resolve candidate paths for `mlx_v0.32.5.json` via `Result`-returning `resolve_snapshot_path`.
+def _record_symbol_entry(
+    result: dict[str, dict[str, dict[str, str]]],
+    api_path: str,
+    kind: str,
+    sig: str,
+    first_line: str,
+) -> None:
+    """Insert a single `api_path` entry (`mlx.<mod>.<name>`) into the normalized module dictionary.
 
     Args:
-        cache_path: Optional explicit path override.
-        snapshot_name: Snapshot identifier to query via `resolve_snapshot_path`.
-
-    Returns:
-        Ordered list of candidate snapshot file paths.
+        result: Target `{module_name: {symbol_name: metadata}}` dictionary to populate.
+        api_path: Fully qualified `mlx.*` API path.
+        kind: Symbol kind (`'function'` or `'class'`).
+        sig: Formatted parameter signature string.
+        first_line: Summary first line of the docstring.
 
     """
-    if cache_path is not None:
-        return [cache_path]
-    resolved = resolve_snapshot_path(snapshot_name)
-    candidates: list[str] = []
-    if isinstance(resolved, Ok):
-        candidates.append(resolved.value)
-    candidates.extend(
-        [
-            os.path.expanduser(f"~/.cache/ml_ecosystem_snapshots/snapshots/{snapshot_name}.json"),
-            os.path.expanduser(f"~/.cache/ml_ecosystem_snapshots/{snapshot_name}.json"),
-        ]
-    )
-    return candidates
+    if "." not in api_path:
+        return
+    mod_name, sym_name = api_path.rsplit(".", 1)
+    if not mod_name or not sym_name:
+        return
+    mod_bucket = result.setdefault(mod_name, {})
+    if sym_name not in mod_bucket:
+        mod_bucket[sym_name] = {
+            "type": kind,
+            "signature": sig,
+            "doc_str": first_line,
+        }
 
 
-def load_cached_ecosystem_snapshot(
-    cache_path: str | None = None,
+def _normalize_categories_payload(
+    categories: Mapping[str, JsonValue],
 ) -> dict[str, dict[str, dict[str, str]]]:
-    """Load the ml-ecosystem-snapshots v0.0.9 MLX JSON and normalize to module map.
+    """Normalize a `SnapshotEnvelope` `categories` mapping into `{module_name: {symbol: metadata}}`.
 
     Args:
-        cache_path: Optional path to the `mlx_v0.32.5.json` file.
+        categories: Raw `categories` mapping from `mlx_v0.33.0.json`.
+
+    Returns:
+        Normalized module dictionary covering both primary `api_path` entries and `aliases`.
+
+    """
+    result: dict[str, dict[str, dict[str, str]]] = {}
+    for items in categories.values():
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            api_path = str(item.get("api_path") or "")
+            kind = str(item.get("kind") or "function")
+            params_raw = item.get("params")
+            param_names: list[str] = []
+            if isinstance(params_raw, list):
+                for p in params_raw:
+                    if isinstance(p, dict) and isinstance(p.get("name"), str):
+                        p_name = str(p["name"])
+                        if p_name not in ("args", "kwargs", "__call__"):
+                            param_names.append(p_name)
+            sig = "(" + ", ".join(param_names) + ")"
+            raw_doc = item.get("docstring")
+            doc_text = raw_doc.strip() if isinstance(raw_doc, str) else ""
+            first_line = doc_text.splitlines()[0] if doc_text else "No documentation available."
+            _record_symbol_entry(result, api_path, kind, sig, first_line)
+            aliases_raw = item.get("aliases")
+            if isinstance(aliases_raw, list):
+                for alias in aliases_raw:
+                    if isinstance(alias, str):
+                        _record_symbol_entry(result, alias, kind, sig, first_line)
+    return result
+
+
+def _normalize_module_map_payload(
+    raw_map: Mapping[str, JsonValue],
+) -> dict[str, dict[str, dict[str, str]]]:
+    """Normalize a `{module_name: {symbol_name: info_dict}}` payload into strict string metadata maps.
+
+    Args:
+        raw_map: Parsed top-level JSON dictionary without a `'categories'` envelope.
+
+    Returns:
+        Normalized `{module_name: {symbol_name: {'type', 'signature', 'doc_str'}}}` dictionary.
+
+    """
+    result: dict[str, dict[str, dict[str, str]]] = {}
+    for mod_name, syms in raw_map.items():
+        if not isinstance(syms, dict):
+            continue
+        mod_dict: dict[str, dict[str, str]] = {}
+        for sym_name, info in syms.items():
+            if isinstance(info, dict):
+                mod_dict[sym_name] = {
+                    "type": str(info.get("type") or "function"),
+                    "signature": str(info.get("signature") or "()"),
+                    "doc_str": str(info.get("doc_str") or "No documentation available."),
+                }
+        if mod_dict:
+            result[mod_name] = mod_dict
+    return result
+
+
+def load_packaged_mlx_snapshot(
+    snapshot_path: str | None = None,
+    snapshot_name: str = DEFAULT_SNAPSHOT_NAME,
+) -> dict[str, dict[str, dict[str, str]]]:
+    """Load `mlx_v0.33.0.json` from `ml_ecosystem_snapshots` in-memory without writing local files.
+
+    Args:
+        snapshot_path: Optional explicit file path override.
+        snapshot_name: Packaged snapshot identifier (defaults to `'mlx_v0.33.0.json'`).
 
     Returns:
         Normalized module dictionary mapping `mlx.*` modules to symbol metadata.
 
     """
-    candidates: list[str] = _resolve_snapshot_candidates(cache_path)
-
-    result: dict[str, dict[str, dict[str, str]]] = {}
-    for path in candidates:
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
-                raw_data = json.load(f)
-            cats: dict[str, list[dict[str, str | list[dict[str, str]] | None]]] = raw_data.get(
-                "categories", {}
-            )
-            for items in cats.values():
-                for item in items:
-                    api_path = str(item.get("api_path", ""))
-                    name = str(item.get("name", ""))
-                    if "." in api_path:
-                        mod_name = api_path.rsplit(".", 1)[0]
-                        params_list = item.get("params", [])
-                        param_names: list[str] = []
-                        if isinstance(params_list, list):
-                            for p in params_list:
-                                if isinstance(p, dict) and "name" in p:
-                                    param_names.append(str(p["name"]))
-                        sig = "(" + ", ".join(param_names) + ")"
-                        doc_str = str(item.get("docstring") or "No documentation available.")
-                        first_line = (
-                            doc_str.strip().splitlines()[0]
-                            if doc_str.strip()
-                            else "No documentation available."
-                        )
-                        if mod_name not in result:
-                            result[mod_name] = {}
-                        result[mod_name][name] = {
-                            "type": str(item.get("kind", "function")),
-                            "signature": sig,
-                            "doc_str": first_line,
-                        }
-    return result
-
-
-def generate_snapshot_file(
-    output_path: str = "mlx_api_snapshot.json",
-    cache_path: str | None = None,
-) -> dict[str, dict[str, dict[str, str]]]:
-    """Generate or refresh the MLX API snapshot JSON file.
-
-    Args:
-        output_path: Destination file path for the snapshot JSON.
-        cache_path: Optional path to the cached `mlx_v0.32.4.json` snapshot.
-
-    Returns:
-        The generated snapshot dictionary.
-
-    """
-    snapshot = load_cached_ecosystem_snapshot(cache_path=cache_path)
-    if snapshot:
-        with open(output_path, "w", encoding="utf-8") as f:
-            json.dump(snapshot, f, indent=2)
-    return snapshot
+    resolved_path = resolve_packaged_mlx_snapshot_path(
+        snapshot_path=snapshot_path,
+        snapshot_name=snapshot_name,
+    )
+    if resolved_path is None:
+        return {}
+    raw_json = _JSON_ADAPTER.validate_json(pathlib.Path(resolved_path).read_text(encoding="utf-8"))
+    if not isinstance(raw_json, dict):
+        return {}
+    cats = raw_json.get("categories")
+    if isinstance(cats, dict):
+        return _normalize_categories_payload(cats)
+    return _normalize_module_map_payload(raw_json)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for generating the MLX API snapshot.
+    """CLI delegation wrapper inspecting or extracting the MLX snapshot via `ml_ecosystem_snapshots`.
+
+    Never writes `.json` files into `zero-mlx`.
 
     Args:
         argv: Optional CLI arguments. Defaults to `sys.argv[1:]`.
 
     Returns:
-        Exit code 0 on success.
+        Exit code `0` on success, `1` if the requested snapshot or live extraction fails.
 
     """
     parser = argparse.ArgumentParser(
-        description="Generate MLX API snapshot using ml-ecosystem-snapshots and ml-switcheroo-ir."
+        description="Inspect or extract the MLX API snapshot via ml-ecosystem-snapshots (zero local JSON writes)."
     )
     parser.add_argument(
-        "--output",
+        "--snapshot",
         type=str,
-        default="mlx_api_snapshot.json",
-        help="Output JSON file path.",
+        default=DEFAULT_SNAPSHOT_NAME,
+        help="Packaged snapshot name inside ml-ecosystem-snapshots (default: mlx_v0.33.0.json).",
     )
     parser.add_argument(
-        "--cache-path",
+        "--snapshot-path",
         type=str,
         default=None,
-        help="Optional path to mlx_v0.32.4.json.",
+        help="Optional explicit snapshot file path override.",
+    )
+    parser.add_argument(
+        "--extract-live",
+        action="store_true",
+        help="Delegate live introspection to ml_ecosystem_snapshots.extract_snapshot.",
+    )
+    parser.add_argument(
+        "--framework",
+        type=str,
+        default="mlx",
+        help="Target framework for --extract-live (default: mlx).",
+    )
+    parser.add_argument(
+        "--include-nonpublic",
+        action="store_true",
+        help="Include non-public symbols during --extract-live introspection.",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
-    generate_snapshot_file(output_path=str(args.output), cache_path=args.cache_path)
-    print(f"Snapshot generated: {args.output}")
+
+    if args.extract_live:
+        live_res = extract_live_mlx_snapshot(
+            framework_name=str(args.framework),
+            include_nonpublic=bool(args.include_nonpublic),
+        )
+        if isinstance(live_res, Err):
+            print(format_snapshot_error(live_res.error), file=sys.stderr)
+            return 1
+        total_live = sum(len(v) for v in live_res.value.envelope.categories.values())
+        print(f"Extracted live snapshot in memory ({total_live} entries; 0 files written).")
+        return 0
+
+    resolved = resolve_packaged_mlx_snapshot_path(
+        snapshot_path=args.snapshot_path,
+        snapshot_name=str(args.snapshot),
+    )
+    if resolved is None:
+        print(f"Error: packaged snapshot '{args.snapshot}' could not be resolved.", file=sys.stderr)
+        return 1
+    loaded = load_packaged_mlx_snapshot(
+        snapshot_path=args.snapshot_path,
+        snapshot_name=str(args.snapshot),
+    )
+    sym_count = sum(len(v) for v in loaded.values())
+    print(f"Resolved packaged MLX snapshot: {resolved} ({sym_count} module endpoints).")
     return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

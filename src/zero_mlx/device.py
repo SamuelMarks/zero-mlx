@@ -1,4 +1,4 @@
-"""Device, Stream, and memory management abstractions for zero_mlx."""
+"""Device, Stream, and memory management abstractions for zero_mlx, backed by Tier-0 `ml_switcheroo_types.device`."""
 
 from __future__ import annotations
 
@@ -9,7 +9,31 @@ from typing import TypeVar, Union
 from ml_switcheroo_compiler.core.config import config
 from ml_switcheroo_compiler.core.device import Device as SwitcherooDevice
 from ml_switcheroo_compiler.core.device import DeviceType as SwitcherooDeviceType
-from ml_switcheroo_ir.typeclasses import Err, Ok, Result
+from ml_switcheroo_types import (
+    Codec,
+    CodecError,
+    Eq,
+    Err,
+    HashableWitness,
+    Ok,
+    Ord,
+    Pretty,
+    Result,
+    contramap_eq,
+    contramap_hash,
+    contramap_ord,
+    is_non_bool_int,
+)
+from ml_switcheroo_types.device import (
+    DEVICE_EQ,
+    DEVICE_HASH,
+    DEVICE_ORD,
+    DEVICE_PRETTY,
+    DEVICE_STR_CODEC,
+    Device as Tier0Device,
+    DeviceType as Tier0DeviceType,
+    parse_device_spec,
+)
 
 from zero_mlx._errors import DeviceResolutionFault, ZeroMlxDomainError, raise_mlx_boundary
 
@@ -17,10 +41,41 @@ _EqT = TypeVar("_EqT")
 
 
 class DeviceType(Enum):
-    """Enumeration of supported compute device types (`cpu` and `gpu`)."""
+    """Enumeration of supported MLX compute device types (`cpu` and `gpu`)."""
 
-    cpu = "cpu"
-    gpu = "gpu"
+    cpu = Tier0DeviceType.CPU.value
+    gpu = Tier0DeviceType.GPU.value
+
+    def to_tier0(self) -> Tier0DeviceType:
+        """Project this MLX `DeviceType` onto its canonical Tier-0 `ml_switcheroo_types.DeviceType`.
+
+        Returns:
+            `Tier0DeviceType.CPU` or `Tier0DeviceType.GPU`.
+
+        """
+        return Tier0DeviceType.CPU if self is DeviceType.cpu else Tier0DeviceType.GPU
+
+    @classmethod
+    def from_tier0(cls, tier0_dt: Tier0DeviceType) -> Result[DeviceResolutionFault, DeviceType]:
+        """Map a Tier-0 `DeviceType` (`CPU`, `GPU`, or `METAL`) totally into an MLX `DeviceType`.
+
+        Args:
+            tier0_dt: Canonical Tier-0 `DeviceType` member.
+
+        Returns:
+            `Ok(DeviceType)` for `CPU`, `GPU`, and `METAL`, else `Err(DeviceResolutionFault)`.
+
+        """
+        if tier0_dt is Tier0DeviceType.CPU:
+            return Ok(cls.cpu)
+        if tier0_dt in (Tier0DeviceType.GPU, Tier0DeviceType.METAL):
+            return Ok(cls.gpu)
+        return Err(
+            DeviceResolutionFault(
+                raw_input=tier0_dt.value,
+                reason="expected 'cpu', 'gpu', or 'metal'",
+            )
+        )
 
     def __str__(self) -> str:
         """Return the device type name as a string.
@@ -69,54 +124,105 @@ class DeviceType(Enum):
 cpu: DeviceType = DeviceType.cpu
 gpu: DeviceType = DeviceType.gpu
 
+DeviceSpecInput = Union[DeviceType, "Device", Tier0Device, Tier0DeviceType, str, int]
+
 
 def parse_device_spec_result(
-    type_spec: DeviceType | Device | str | int,
+    type_spec: DeviceSpecInput,
     index: int = 0,
-) -> Result[ZeroMlxDomainError, tuple[DeviceType, int]]:
-    """Parse a device specification totally into `Result[ZeroMlxDomainError, tuple[DeviceType, int]]`.
+) -> Result[DeviceResolutionFault, tuple[DeviceType, int]]:
+    """Parse a device specification totally via Tier-0 `parse_device_spec` into `Result[..., tuple[DeviceType, int]]`.
 
     Args:
-        type_spec: Device type (`DeviceType`, `Device`, string name, or unsupported integer).
-        index: Numeric device index when `type_spec` is not already a `Device`.
+        type_spec: Device type (`DeviceType`, `Device`, `Tier0Device`, `Tier0DeviceType`, string, or invalid int).
+        index: Numeric device index when `type_spec` does not carry an explicit ordinal.
 
     Returns:
         `Ok((DeviceType, index))` on valid device specification, else `Err(DeviceResolutionFault)`.
 
     """
+    if not is_non_bool_int(index) or index < 0:
+        return Err(
+            DeviceResolutionFault(
+                raw_input=str(index),
+                reason="device index must be a non-negative integer",
+            )
+        )
     if isinstance(type_spec, Device):
         return Ok((type_spec.type, type_spec.index))
     if isinstance(type_spec, DeviceType):
-        return Ok((type_spec, index))
+        return Ok((type_spec, int(index)))
+    if isinstance(type_spec, Tier0Device):
+        dt_res = DeviceType.from_tier0(type_spec.device_type)
+        if isinstance(dt_res, Err):
+            return dt_res
+        return Ok((dt_res.value, type_spec.index))
+    if isinstance(type_spec, Tier0DeviceType):
+        dt_res = DeviceType.from_tier0(type_spec)
+        if isinstance(dt_res, Err):
+            return dt_res
+        return Ok((dt_res.value, int(index)))
     if isinstance(type_spec, str):
-        clean = type_spec.lower()
-        if clean in ("cpu", "gpu"):
-            return Ok((DeviceType(clean), index))
-        return Err(DeviceResolutionFault(raw_input=type_spec, reason="expected 'cpu' or 'gpu'"))
+        parsed = parse_device_spec(type_spec)
+        if isinstance(parsed, Err):
+            return Err(DeviceResolutionFault(raw_input=type_spec, reason=parsed.error.reason))
+        dt_res = DeviceType.from_tier0(parsed.value.device_type)
+        if isinstance(dt_res, Err):
+            return Err(DeviceResolutionFault(raw_input=type_spec, reason=dt_res.error.reason))
+        eff_idx = parsed.value.index if ":" in type_spec and index == 0 else int(index)
+        return Ok((dt_res.value, eff_idx))
     return Err(DeviceResolutionFault(raw_input=str(type_spec), reason="unsupported device type"))
 
 
 class Device:
-    """Representation of a specific compute device and index."""
-
-    index: int = 0
+    """Representation of a specific compute device and index backed by Tier-0 `ml_switcheroo_types.Device`."""
 
     def __init__(
-        self, type: DeviceType | Device | str | int = DeviceType.cpu, index: int = 0
+        self,
+        type: DeviceSpecInput = DeviceType.cpu,
+        index: int = 0,
     ) -> None:
-        """Initialize a `Device` instance.
+        """Initialize a `Device` instance backed by Tier-0 `Device`.
 
         Args:
-            type: Device type (`DeviceType.cpu`, `DeviceType.gpu`, `Device`, or string).
+            type: Device type (`DeviceType.cpu`, `DeviceType.gpu`, `Device`, `Tier0Device`, or string).
             index: Numeric device index. Defaults to 0.
 
         Raises:
-            ValueError: If `type` cannot be converted to a valid `DeviceType`.
+            ValueError: If `type` or `index` cannot be converted to a valid MLX `Device`.
 
         """
         resolved_type, resolved_idx = raise_mlx_boundary(parse_device_spec_result(type, index))
-        self._type: DeviceType = resolved_type
-        self.index = resolved_idx
+        self._tier0: Tier0Device = Tier0Device(
+            device_type=resolved_type.to_tier0(),
+            index=resolved_idx,
+        )
+
+    def to_tier0(self) -> Tier0Device:
+        """Return the underlying Tier-0 `ml_switcheroo_types.Device` descriptor.
+
+        Returns:
+            Canonical frozen Tier-0 `Device` instance.
+
+        """
+        return self._tier0
+
+    @classmethod
+    def from_tier0(cls, tier0_dev: Tier0Device) -> Result[DeviceResolutionFault, Device]:
+        """Project a Tier-0 `ml_switcheroo_types.Device` totally into a `zero_mlx.Device`.
+
+        Args:
+            tier0_dev: Canonical Tier-0 `Device` descriptor.
+
+        Returns:
+            `Ok(Device)` for `cpu`/`gpu`/`metal` devices, else `Err(DeviceResolutionFault)`.
+
+        """
+        parsed = parse_device_spec_result(tier0_dev)
+        if isinstance(parsed, Err):
+            return parsed
+        dev_type, dev_idx = parsed.value
+        return Ok(cls(dev_type, dev_idx))
 
     @property
     def type(self) -> DeviceType:
@@ -126,7 +232,7 @@ class Device:
             `DeviceType` (`DeviceType.cpu` or `DeviceType.gpu`).
 
         """
-        return self._type
+        return DeviceType.cpu if self._tier0.device_type is Tier0DeviceType.CPU else DeviceType.gpu
 
     @type.setter
     def type(self, value: DeviceType) -> None:
@@ -136,10 +242,30 @@ class Device:
             value: New `DeviceType` value.
 
         """
-        self._type = value
+        self._tier0 = Tier0Device(device_type=value.to_tier0(), index=self._tier0.index)
+
+    @property
+    def index(self) -> int:
+        """Return the non-negative device ordinal index.
+
+        Returns:
+            Zero-based device ordinal integer.
+
+        """
+        return self._tier0.index
+
+    @index.setter
+    def index(self, value: int) -> None:
+        """Set the non-negative device ordinal index.
+
+        Args:
+            value: New zero-based device ordinal integer.
+
+        """
+        self._tier0 = Tier0Device(device_type=self._tier0.device_type, index=value)
 
     def __eq__(self, other: _EqT) -> bool:
-        """Compare equality against another `Device` or `DeviceType`.
+        """Compare equality against another `Device` or `DeviceType` via Tier-0 `DEVICE_EQ`.
 
         Args:
             other: Other device or device type to compare with.
@@ -151,17 +277,17 @@ class Device:
         if isinstance(other, DeviceType):
             return self.type == other
         if isinstance(other, Device):
-            return self.type == other.type and self.index == other.index
+            return DEVICE_EQ.eq(self._tier0, other._tier0)
         return False
 
     def __hash__(self) -> int:
-        """Compute hash value for the device.
+        """Compute hash value for the device via Tier-0 `DEVICE_HASH`.
 
         Returns:
-            Integer hash of `(self.type, self.index)`.
+            Integer hash computed by Tier-0 `DEVICE_HASH`.
 
         """
-        return hash((self.type, self.index))
+        return DEVICE_HASH.hash_value(self._tier0)
 
     def __str__(self) -> str:
         """Return the human-readable string representation of the device.
@@ -180,6 +306,57 @@ class Device:
 
         """
         return str(self)
+
+
+def _encode_mlx_device_str(dev: Device) -> str:
+    """Encode a `zero_mlx.Device` into canonical `'<type>:<index>'` wire format via Tier-0 `DEVICE_STR_CODEC`.
+
+    Args:
+        dev: Frontend `zero_mlx.Device` instance.
+
+    Returns:
+        Canonical `'<type>:<index>'` string.
+
+    """
+    return DEVICE_STR_CODEC.encode(dev.to_tier0())
+
+
+def _decode_mlx_device_str(wire: str) -> Result[CodecError, Device]:
+    """Decode a wire device specification string into `zero_mlx.Device` via Tier-0 `DEVICE_STR_CODEC`.
+
+    Args:
+        wire: Wire device specification string (e.g. `'cpu:0'`, `'gpu:1'`, `'metal:0'`).
+
+    Returns:
+        `Ok(Device)` on valid MLX device string, else `Err(CodecError)`.
+
+    """
+    decoded = DEVICE_STR_CODEC.decode(wire)
+    if isinstance(decoded, Err):
+        return decoded
+    projected = Device.from_tier0(decoded.value)
+    if isinstance(projected, Ok):
+        return Ok(projected.value)
+    return Err(
+        CodecError(
+            path=("device",),
+            expected="MLX cpu, gpu, or metal Device string",
+            actual_description=wire,
+            message=projected.error.reason,
+        )
+    )
+
+
+MLX_TIER0_DEVICE_EQ: Eq[Device] = contramap_eq(DEVICE_EQ, Device.to_tier0)
+MLX_TIER0_DEVICE_ORD: Ord[Device] = contramap_ord(DEVICE_ORD, Device.to_tier0)
+MLX_TIER0_DEVICE_HASH: HashableWitness[Device] = contramap_hash(DEVICE_HASH, Device.to_tier0)
+MLX_TIER0_DEVICE_PRETTY: Pretty[Device] = Pretty(
+    render=lambda dev: DEVICE_PRETTY.render(dev.to_tier0())
+)
+MLX_TIER0_DEVICE_STR_CODEC: Codec[str, Device] = Codec(
+    encode=_encode_mlx_device_str,
+    decode=_decode_mlx_device_str,
+)
 
 
 class Stream:
@@ -579,3 +756,52 @@ def set_wired_limit(limit: int) -> int:
     prev: int = _wired_limit
     _wired_limit = limit
     return prev
+
+
+__all__ = [
+    "DEVICE_EQ",
+    "DEVICE_HASH",
+    "DEVICE_ORD",
+    "DEVICE_PRETTY",
+    "DEVICE_STR_CODEC",
+    "Device",
+    "DeviceSpecInput",
+    "DeviceType",
+    "MLX_TIER0_DEVICE_EQ",
+    "MLX_TIER0_DEVICE_HASH",
+    "MLX_TIER0_DEVICE_ORD",
+    "MLX_TIER0_DEVICE_PRETTY",
+    "MLX_TIER0_DEVICE_STR_CODEC",
+    "Stream",
+    "StreamContext",
+    "StreamOrDeviceInput",
+    "ThreadLocalStream",
+    "Tier0Device",
+    "Tier0DeviceType",
+    "clear_cache",
+    "clear_streams",
+    "cpu",
+    "default_device",
+    "default_stream",
+    "device_count",
+    "device_info",
+    "get_active_memory",
+    "get_cache_memory",
+    "get_memory_limit",
+    "get_peak_memory",
+    "gpu",
+    "is_available",
+    "new_stream",
+    "new_thread_local_stream",
+    "new_thread_unsafe_stream",
+    "parse_device_spec",
+    "parse_device_spec_result",
+    "reset_peak_memory",
+    "set_cache_limit",
+    "set_default_device",
+    "set_default_stream",
+    "set_memory_limit",
+    "set_wired_limit",
+    "stream",
+    "synchronize",
+]

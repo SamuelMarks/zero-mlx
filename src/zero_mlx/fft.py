@@ -8,9 +8,9 @@ from typing import Sequence
 import ml_switcheroo_compiler.ops.signal as sig
 
 from zero_mlx._narrow import array_from_op_value
-from zero_mlx._types import ArrayInput, AxesLike, StreamOrDevice
+from zero_mlx._types import ArrayInput, AxesLike, DTypeLike, StreamOrDevice
 from zero_mlx.array import array
-from zero_mlx.dtypes import complex64, float32
+from zero_mlx.dtypes import complex64, complex128, float32, float64, resolve_dtype
 
 
 def _as_array(x: ArrayInput) -> array:
@@ -370,10 +370,70 @@ def irfftn(
     )
 
 
+def hfft(
+    a: ArrayInput,
+    n: int | None = None,
+    axis: int = -1,
+    norm: str | None = "backward",
+    stream: StreamOrDevice = None,
+) -> array:
+    """Compute the one-dimensional discrete Hermitian Fourier Transform on a complex input.
+
+    Args:
+        a: Complex-valued input array with Hermitian symmetry.
+        n: Length of the transformed real output axis.
+        axis: Axis along which to compute the Hermitian FFT.
+        norm: Normalization mode (`'backward'`, `'ortho'`, or `'forward'`).
+        stream: Optional stream or device.
+
+    Returns:
+        Real output `array` of dtype `float32` (or `float64` for `complex128` input).
+
+    """
+    _ = stream
+    arr = _as_array(a)
+    out_dt = float64 if arr.dtype in (complex128, float64) else float32
+    return array_from_op_value(
+        sig.Hfft()(arr._tensor, n=n, axis=axis, norm=norm or "backward"),
+        dtype=out_dt,
+        op_name="hfft",
+    )
+
+
+def ihfft(
+    a: ArrayInput,
+    n: int | None = None,
+    axis: int = -1,
+    norm: str | None = "backward",
+    stream: StreamOrDevice = None,
+) -> array:
+    """Compute the inverse of `hfft` on a real-valued input.
+
+    Args:
+        a: Real-valued input array.
+        n: Length of the transformed input axis.
+        axis: Axis along which to compute the inverse Hermitian FFT.
+        norm: Normalization mode (`'backward'`, `'ortho'`, or `'forward'`).
+        stream: Optional stream or device.
+
+    Returns:
+        Complex output `array` of dtype `complex64` (or `complex128` for `float64` input).
+
+    """
+    _ = stream
+    arr = _as_array(a)
+    out_dt = complex128 if arr.dtype in (float64, complex128) else complex64
+    return array_from_op_value(
+        sig.Ihfft()(arr._tensor, n=n, axis=axis, norm=norm or "backward"),
+        dtype=out_dt,
+        op_name="ihfft",
+    )
+
+
 def fftfreq(
     n: int,
     d: float = 1.0,
-    *,
+    dtype: DTypeLike = None,
     stream: StreamOrDevice = None,
 ) -> array:
     """Return the Discrete Fourier Transform sample frequencies.
@@ -381,6 +441,7 @@ def fftfreq(
     Args:
         n: Window length.
         d: Sample spacing (inverse of the sampling rate).
+        dtype: Desired output data type (defaults to `float32`).
         stream: Optional stream or device.
 
     Returns:
@@ -388,13 +449,14 @@ def fftfreq(
 
     """
     _ = stream
-    return array(sig.Fftfreq()(n, d=d), dtype=float32)
+    out_dt = resolve_dtype(dtype, default=float32)
+    return array(sig.Fftfreq()(n, d=d), dtype=out_dt)
 
 
 def rfftfreq(
     n: int,
     d: float = 1.0,
-    *,
+    dtype: DTypeLike = None,
     stream: StreamOrDevice = None,
 ) -> array:
     """Return the Discrete Fourier Transform sample frequencies for `rfft`.
@@ -402,6 +464,7 @@ def rfftfreq(
     Args:
         n: Window length.
         d: Sample spacing (inverse of the sampling rate).
+        dtype: Desired output data type (defaults to `float32`).
         stream: Optional stream or device.
 
     Returns:
@@ -409,7 +472,8 @@ def rfftfreq(
 
     """
     _ = stream
-    return array_from_op_value(sig.rfftfreq(n, d=d), dtype=float32, op_name="rfftfreq")
+    out_dt = resolve_dtype(dtype, default=float32)
+    return array_from_op_value(sig.rfftfreq(n, d=d), dtype=out_dt, op_name="rfftfreq")
 
 
 def fftshift(
@@ -711,10 +775,12 @@ __all__ = [
     "fftfreq",
     "fftn",
     "fftshift",
+    "hfft",
     "ifft",
     "ifft2",
     "ifftn",
     "ifftshift",
+    "ihfft",
     "irfft",
     "irfft2",
     "irfftn",

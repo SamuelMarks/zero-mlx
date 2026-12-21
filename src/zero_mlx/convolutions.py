@@ -1076,6 +1076,7 @@ def quantized_matmul(
     group_size: int | None = None,
     bits: int | None = None,
     mode: str = "affine",
+    global_scale: ArrayInput | None = None,
     *,
     stream: StreamOrDevice = None,
 ) -> array:
@@ -1090,6 +1091,7 @@ def quantized_matmul(
         group_size: Quantization group size.
         bits: Bits per quantized element.
         mode: Quantization mode.
+        global_scale: Optional per-input float32 scale used for `'nvfp4'` quantization.
         stream: Optional stream or device.
 
     Returns:
@@ -1104,12 +1106,16 @@ def quantized_matmul(
         group_size=group_size,
         bits=bits,
         mode=mode,
+        global_scale=global_scale,
         dtype=x_arr.dtype,
         stream=stream,
     )
+    import zero_mlx.ops as _ops
+
     if transpose and w_deq.ndim >= 2 and x_arr.ndim >= 1 and w_deq.shape[-1] > x_arr.shape[-1]:
         w_deq = w_deq[..., : x_arr.shape[-1]]
-    return x_arr @ (w_deq.T if transpose else w_deq)
+    w_rhs = (_ops.swapaxes(w_deq, -1, -2) if w_deq.ndim >= 2 else w_deq.T) if transpose else w_deq
+    return x_arr @ w_rhs
 
 
 def gather_qmm(
@@ -1149,7 +1155,7 @@ def gather_qmm(
         Gathered quantized matmul `array`.
 
     """
-    _ = (global_scale, sorted_indices)
+    _ = sorted_indices
     x_arr = _as_array(x)
     w_arr = _as_array(w)
     s_arr = _as_array(scales)
@@ -1178,6 +1184,7 @@ def gather_qmm(
         group_size=group_size,
         bits=bits,
         mode=mode,
+        global_scale=global_scale,
         stream=stream,
     )
 

@@ -1,4 +1,4 @@
-**Current Repository Context:** You are viewing the unified architecture documentation from within the `zero-mlx` repository.
+**Current Repository Context:** You are viewing the unified architecture documentation from within the `zero-mlx` (`v0.33.0`) repository.
 
 # Abstract ML Machine Ecosystem Architecture
 

@@ -1,19 +1,110 @@
 #!/usr/bin/env python3
-"""Check API parity of zero_mlx against mlx_api_snapshot.json and ml-ecosystem-snapshots v0.0.9."""
+"""Check API parity of `zero_mlx` directly against `mlx_v0.33.0.json` in `ml-ecosystem-snapshots` (`v0.0.11`)."""
 
 from __future__ import annotations
 
 import ast
-import json
 import os
+import pathlib
 import sys
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from ml_ecosystem_snapshots.cli.resolver import resolve_snapshot_path
-from ml_switcheroo_ir.typeclasses import Ok
+from ml_switcheroo_types import JsonValue, Ok
+from pydantic import TypeAdapter
 
 NL: str = chr(10)
 CR: str = chr(13)
+DEFAULT_SNAPSHOT_NAME: str = "mlx_v0.33.0.json"
+_JSON_ADAPTER: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
+
+
+def _resolve_packaged_snapshot(
+    snapshot_path: str | None = None,
+    snapshot_name: str = DEFAULT_SNAPSHOT_NAME,
+) -> str | None:
+    """Resolve `mlx_v0.33.0.json` directly from the installed `ml_ecosystem_snapshots` package FIRST.
+
+    Args:
+        snapshot_path: Optional explicit file path override.
+        snapshot_name: Packaged snapshot identifier (defaults to `'mlx_v0.33.0.json'`).
+
+    Returns:
+        Absolute path to the resolved snapshot JSON, or `None` if not found.
+
+    """
+    if snapshot_path is not None:
+        return os.path.abspath(snapshot_path) if os.path.isfile(snapshot_path) else None
+
+    resolved = resolve_snapshot_path(snapshot_name)
+    if isinstance(resolved, Ok) and "/.cache/ml_ecosystem_snapshots" not in os.path.abspath(
+        resolved.value
+    ).replace("\\", "/"):
+        return os.path.abspath(resolved.value)
+    return None
+
+
+def _extract_snapshot_apis(
+    raw_json: Mapping[str, JsonValue],
+) -> dict[str, tuple[str, dict[str, str]]]:
+    """Extract `{symbol_name: (full_api_path, {'signature', 'doc_str'})}` from a snapshot payload.
+
+    Args:
+        raw_json: Parsed `SnapshotEnvelope` (`'categories'`) or legacy module-map JSON dictionary.
+
+    Returns:
+        Mapping from symbol name to `(full_api_path, metadata_dict)`.
+
+    """
+    apis: dict[str, tuple[str, dict[str, str]]] = {}
+    cats = raw_json.get("categories")
+    if isinstance(cats, dict):
+        for items in cats.values():
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                api_path = str(item.get("api_path") or "")
+                name = str(item.get("name") or "")
+                raw_doc = item.get("docstring")
+                doc_str = (
+                    raw_doc.strip()
+                    if isinstance(raw_doc, str) and raw_doc.strip()
+                    else "No documentation available."
+                )
+                params_raw = item.get("params")
+                p_names = [
+                    str(p["name"])
+                    for p in (params_raw if isinstance(params_raw, list) else ())
+                    if isinstance(p, dict)
+                    and isinstance(p.get("name"), str)
+                    and str(p["name"]) not in ("args", "kwargs", "__call__")
+                ]
+                sig = "(" + ", ".join(p_names) + ")"
+                if name and api_path and name not in apis:
+                    apis[name] = (api_path, {"signature": sig, "doc_str": doc_str})
+                aliases_raw = item.get("aliases")
+                for alias in aliases_raw if isinstance(aliases_raw, list) else ():
+                    if isinstance(alias, str) and "." in alias:
+                        a_name = alias.rsplit(".", 1)[-1]
+                        if a_name not in apis:
+                            apis[a_name] = (alias, {"signature": sig, "doc_str": doc_str})
+        return apis
+
+    for mod_name, syms in raw_json.items():
+        if not isinstance(syms, dict):
+            continue
+        for sym_name, info in syms.items():
+            if isinstance(info, dict) and sym_name not in apis:
+                apis[sym_name] = (
+                    f"{mod_name}.{sym_name}",
+                    {
+                        "signature": str(info.get("signature") or ""),
+                        "doc_str": str(info.get("doc_str") or ""),
+                    },
+                )
+    return apis
 
 
 def parse_defs(filepath: str, zero_api: set[str]) -> None:
@@ -46,110 +137,35 @@ def parse_defs(filepath: str, zero_api: set[str]) -> None:
                     zero_api.add(bound_name)
 
 
-def _resolve_ecosystem_candidates(
-    ecosystem_path: str | None = None,
-    snapshot_name: str = "mlx_v0.32.5",
-) -> list[str]:
-    """Resolve candidate paths for `mlx_v0.32.5.json` using `Result`-returning `resolve_snapshot_path`.
-
-    Args:
-        ecosystem_path: Optional explicit path override.
-        snapshot_name: Snapshot identifier to query via `resolve_snapshot_path`.
-
-    Returns:
-        Ordered list of candidate snapshot file paths.
-
-    """
-    if ecosystem_path is not None:
-        return [ecosystem_path]
-    resolved_res = resolve_snapshot_path(snapshot_name)
-    candidates: list[str] = []
-    if isinstance(resolved_res, Ok):
-        candidates.append(resolved_res.value)
-    candidates.extend(
-        [
-            os.path.expanduser(f"~/.cache/ml_ecosystem_snapshots/snapshots/{snapshot_name}.json"),
-            os.path.expanduser(f"~/.cache/ml_ecosystem_snapshots/{snapshot_name}.json"),
-        ]
-    )
-    return candidates
-
-
-def _load_ecosystem_v009_apis(
-    ecosystem_path: str | None = None,
-) -> dict[str, tuple[str, dict[str, str]]]:
-    """Load additional API definitions from ml-ecosystem-snapshots v0.0.9 if available.
-
-    Args:
-        ecosystem_path: Optional explicit path to `mlx_v0.32.5.json`.
-
-    Returns:
-        Mapping from symbol name to `(full_api_path, metadata_dict)`.
-
-    """
-    candidates: list[str] = _resolve_ecosystem_candidates(ecosystem_path)
-
-    apis: dict[str, tuple[str, dict[str, str]]] = {}
-    for path in candidates:
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-            cats: dict[str, list[dict[str, str]]] = data.get("categories", {})
-            for items in cats.values():
-                for item in items:
-                    name = str(item.get("name", ""))
-                    api_path = str(item.get("api_path", ""))
-                    if name and api_path and name not in apis:
-                        apis[name] = (
-                            api_path,
-                            {
-                                "signature": "(...)",
-                                "doc_str": str(
-                                    item.get("docstring") or "No documentation available."
-                                ),
-                            },
-                        )
-    return apis
-
-
-_load_ecosystem_v005_apis = _load_ecosystem_v009_apis
-_load_ecosystem_v004_apis = _load_ecosystem_v009_apis
-
-
 def check_parity(
-    snapshot_path: str = "mlx_api_snapshot.json",
+    snapshot_path: str | None = None,
     src_dir: str = "src/zero_mlx",
     missing_api_path: str = "MLX_MISSING_API.md",
-    ecosystem_path: str | None = None,
+    snapshot_name: str = DEFAULT_SNAPSHOT_NAME,
 ) -> bool:
-    """Verify that all APIs in the snapshot exist in `src/zero_mlx` and update `MLX_MISSING_API.md`.
+    """Verify that all APIs in `mlx_v0.33.0.json` exist in `src/zero_mlx` and update `MLX_MISSING_API.md`.
 
     Args:
-        snapshot_path: Path to `mlx_api_snapshot.json`.
+        snapshot_path: Optional explicit snapshot file path override.
         src_dir: Root directory of `zero_mlx` source files.
         missing_api_path: Output markdown file tracking missing APIs.
-        ecosystem_path: Optional path to `mlx_v0.32.4.json`.
+        snapshot_name: Packaged snapshot identifier in `ml_ecosystem_snapshots` (default `'mlx_v0.33.0.json'`).
 
     Returns:
         True if `MLX_MISSING_API.md` is unchanged and zero APIs are missing, False otherwise.
 
     """
-    if not os.path.exists(snapshot_path):
-        print(f"Error: {snapshot_path} not found.")
+    resolved = _resolve_packaged_snapshot(
+        snapshot_path=snapshot_path,
+        snapshot_name=snapshot_name,
+    )
+    if resolved is None:
+        target_desc = snapshot_path if snapshot_path is not None else snapshot_name
+        print(f"Error: {target_desc} not found.")
         return False
 
-    with open(snapshot_path, encoding="utf-8") as f:
-        snapshot: dict[str, dict[str, dict[str, str]]] = json.load(f)
-
-    mlx_apis: dict[str, tuple[str, dict[str, str]]] = {}
-    for mod_name, apis in snapshot.items():
-        for name, info in apis.items():
-            if name not in mlx_apis:
-                mlx_apis[name] = (f"{mod_name}.{name}", info)
-
-    for name, val in _load_ecosystem_v009_apis(ecosystem_path).items():
-        if name not in mlx_apis:
-            mlx_apis[name] = val
+    raw_json = _JSON_ADAPTER.validate_json(pathlib.Path(resolved).read_text(encoding="utf-8"))
+    mlx_apis = _extract_snapshot_apis(raw_json) if isinstance(raw_json, dict) else {}
 
     zero_api: set[str] = set()
     for root, _, files in os.walk(src_dir):
@@ -207,17 +223,17 @@ def check_parity(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for checking API parity.
+    """CLI entrypoint for checking API parity against `mlx_v0.33.0.json`.
 
     Args:
-        argv: Optional CLI arguments.
+        argv: Optional CLI arguments (`[snapshot_path_override]`).
 
     Returns:
         Exit code 0 on pass, 1 on failure.
 
     """
-    snap = argv[0] if argv else "mlx_api_snapshot.json"
-    if not check_parity(snapshot_path=snap):
+    snap_override: str | None = argv[0] if argv else None
+    if not check_parity(snapshot_path=snap_override):
         sys.exit(1)
     return 0
 

@@ -126,6 +126,7 @@ Requirement: Minimum one test per API.
 - [x] `grad`
 - [x] `greater`
 - [x] `greater_equal`
+- [x] `grouped_mm`
 - [x] `hadamard_transform`
 - [x] `hamming`
 - [x] `hanning`
@@ -221,6 +222,7 @@ Requirement: Minimum one test per API.
 - [x] `set_wired_limit`
 - [x] `sigmoid`
 - [x] `sign`
+- [x] `signbit`
 - [x] `sin`
 - [x] `sinh`
 - [x] `slice`
@@ -272,10 +274,12 @@ Requirement: Minimum one test per API.
 - [x] `fftfreq`
 - [x] `fftn`
 - [x] `fftshift`
+- [x] `hfft`
 - [x] `ifft`
 - [x] `ifft2`
 - [x] `ifftn`
 - [x] `ifftshift`
+- [x] `ihfft`
 - [x] `irfft`
 - [x] `irfft2`
 - [x] `irfftn`
@@ -291,6 +295,7 @@ Requirement: Minimum one test per API.
 - [x] `cholesky_inv`
 - [x] `cross`
 - [x] `det`
+- [x] `diagonal`
 - [x] `eig`
 - [x] `eigh`
 - [x] `eigvals`
@@ -298,14 +303,22 @@ Requirement: Minimum one test per API.
 - [x] `inv`
 - [x] `lu`
 - [x] `lu_factor`
+- [x] `matmul`
+- [x] `matrix_norm`
+- [x] `matrix_transpose`
 - [x] `norm`
+- [x] `outer`
 - [x] `pinv`
 - [x] `qr`
 - [x] `slogdet`
 - [x] `solve`
 - [x] `solve_triangular`
 - [x] `svd`
+- [x] `tensordot`
+- [x] `trace`
 - [x] `tri_inv`
+- [x] `vecdot`
+- [x] `vector_norm`
 
 ## `mlx.core.random`
 - [x] `bernoulli`

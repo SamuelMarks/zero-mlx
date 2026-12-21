@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""Verify exported zero_mlx module hierarchy, classes, fields, functions, args, types, defaults, and docstrings via static AST analysis against mlx_api_snapshot.json and ml-ecosystem-snapshots v0.0.9 (mlx_v0.32.5.json)."""
+"""Verify exported `zero_mlx` module hierarchy, classes, fields, functions, args, types, and docstrings via static AST analysis against `mlx_v0.33.0.json` in `ml-ecosystem-snapshots` (`v0.0.11`)."""
 
 from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
-import json
 import os
+import pathlib
 import sys
 import types
-from typing import Literal, Sequence
+from typing import Literal, Mapping, Sequence
 
 from ml_ecosystem_snapshots.cli.resolver import resolve_snapshot_path
 from ml_ecosystem_snapshots.compliance import score_compliance
-from ml_switcheroo_ir.schema.ghost import GhostRef
-from ml_switcheroo_ir.typeclasses import Ok
+from ml_switcheroo_types import GhostRef, JsonValue, Ok
+from pydantic import TypeAdapter
+
+DEFAULT_SNAPSHOT_NAME: str = "mlx_v0.33.0.json"
+_JSON_ADAPTER: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 
 REQUIRED_MODULE_HIERARCHY: tuple[str, ...] = (
     "zero_mlx",
@@ -170,36 +173,101 @@ def get_public_api(module: types.ModuleType | None) -> set[str]:
     return {name for name in dir(module) if not name.startswith("_")}
 
 
-def resolve_ecosystem_v009_path(
+def _resolve_packaged_snapshot(
+    snapshot_path: str | None = None,
+    snapshot_name: str = DEFAULT_SNAPSHOT_NAME,
+) -> str | None:
+    """Resolve `mlx_v0.33.0.json` directly from the installed `ml_ecosystem_snapshots` package FIRST.
+
+    Args:
+        snapshot_path: Optional explicit path override.
+        snapshot_name: Packaged snapshot identifier (defaults to `'mlx_v0.33.0.json'`).
+
+    Returns:
+        Absolute path to the resolved snapshot JSON, or `None` if unresolvable.
+
+    """
+    if snapshot_path is not None:
+        return os.path.abspath(snapshot_path) if os.path.isfile(snapshot_path) else None
+
+    resolved = resolve_snapshot_path(snapshot_name)
+    if isinstance(resolved, Ok) and "/.cache/ml_ecosystem_snapshots" not in os.path.abspath(
+        resolved.value
+    ).replace("\\", "/"):
+        return os.path.abspath(resolved.value)
+    return None
+
+
+def resolve_ecosystem_v011_path(
     ecosystem_path: str | None = None,
-    snapshot_name: str = "mlx_v0.32.5",
+    snapshot_name: str = DEFAULT_SNAPSHOT_NAME,
 ) -> list[str]:
-    """Return candidate paths for `mlx_v0.32.5.json` from `ml-ecosystem-snapshots` v0.0.9.
+    """Return resolved packaged snapshot path list for `mlx_v0.33.0.json` from `ml-ecosystem-snapshots` `v0.0.11`.
 
     Args:
         ecosystem_path: Optional explicit path override.
-        snapshot_name: Snapshot identifier to query via `resolve_snapshot_path`.
+        snapshot_name: Snapshot identifier to resolve inside `ml_ecosystem_snapshots`.
 
     Returns:
-        List of candidate file paths in priority order.
+        Single-element list containing the resolved snapshot path, or an empty list if unresolvable.
 
     """
-    if ecosystem_path is not None:
-        return [ecosystem_path]
-    resolved = resolve_snapshot_path(snapshot_name)
-    candidates: list[str] = []
-    if isinstance(resolved, Ok):
-        candidates.append(resolved.value)
-    candidates.extend(
-        [
-            os.path.expanduser(f"~/.cache/ml_ecosystem_snapshots/snapshots/{snapshot_name}.json"),
-            os.path.expanduser(f"~/.cache/ml_ecosystem_snapshots/{snapshot_name}.json"),
-        ]
+    resolved = _resolve_packaged_snapshot(
+        snapshot_path=ecosystem_path,
+        snapshot_name=snapshot_name,
     )
-    return candidates
+    return [resolved] if resolved is not None else []
 
 
-resolve_ecosystem_v005_path = resolve_ecosystem_v009_path
+def _record_mod_sym(out: dict[str, set[str]], api_path: str) -> None:
+    """Record `api_path` (`mlx.<mod>.<sym>`) into `out` when both module and symbol are non-empty.
+
+    Args:
+        out: Target `{module_name: {symbols}}` mapping.
+        api_path: Dotted API path string.
+
+    """
+    if "." not in api_path:
+        return
+    mod_n, sym_n = api_path.rsplit(".", 1)
+    if mod_n and sym_n:
+        out.setdefault(mod_n, set()).add(sym_n)
+
+
+def _extract_module_symbols_from_snapshot(
+    raw_json: Mapping[str, JsonValue],
+) -> dict[str, set[str]]:
+    """Extract `{module_name: {symbol_names...}}` from a `SnapshotEnvelope` or module-map JSON dict.
+
+    Args:
+        raw_json: Parsed snapshot JSON dictionary.
+
+    Returns:
+        Mapping from `mlx.*` module names to expected symbol sets (including aliases).
+
+    """
+    out: dict[str, set[str]] = {}
+    cats = raw_json.get("categories")
+    if isinstance(cats, dict):
+        for items in cats.values():
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                _record_mod_sym(out, str(item.get("api_path") or ""))
+                aliases_raw = item.get("aliases")
+                for alias in aliases_raw if isinstance(aliases_raw, list) else ():
+                    if isinstance(alias, str):
+                        _record_mod_sym(out, alias)
+        return out
+
+    for mod_name, syms in raw_json.items():
+        if isinstance(syms, dict):
+            valid_syms = {k for k, v in syms.items() if isinstance(v, dict)}
+            if valid_syms:
+                out[mod_name] = valid_syms
+    return out
 
 
 def _extract_fn_params(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[AstParamSpec, ...]:
@@ -506,7 +574,7 @@ def _verify_symbol_spec_against_ref(ref: GhostRef, sym: AstSymbolSpec) -> int:
     """Verify an `AstSymbolSpec` against a `GhostRef`'s kind, docstring, and parameter signature.
 
     Args:
-        ref: Ground-truth `GhostRef` from `ml-ecosystem-snapshots` v0.0.9.
+        ref: Ground-truth `GhostRef` from `ml-ecosystem-snapshots` `v0.0.11`.
         sym: Static AST symbol descriptor extracted from `zero_mlx`.
 
     Returns:
@@ -551,7 +619,7 @@ def verify_ghost_ref_signature(
     parameter names and annotations.
 
     Args:
-        ref: Ground-truth `GhostRef` from `ml-ecosystem-snapshots` v0.0.9.
+        ref: Ground-truth `GhostRef` from `ml-ecosystem-snapshots` `v0.0.11`.
         mod: Target `zero_mlx` module.
 
     Returns:
@@ -565,25 +633,37 @@ def verify_ghost_ref_signature(
 
 
 def verify_snapshot(
-    snapshot_path: str = "mlx_api_snapshot.json",
+    snapshot_path: str | None = None,
     ecosystem_path: str | None = None,
+    snapshot_name: str = DEFAULT_SNAPSHOT_NAME,
 ) -> bool:
-    """Verify that `zero_mlx` submodules export all symbols and signatures from the MLX snapshots.
+    """Verify that `zero_mlx` submodules export all symbols and signatures from `mlx_v0.33.0.json`.
 
     Args:
-        snapshot_path: Path to `mlx_api_snapshot.json`.
-        ecosystem_path: Optional path to `mlx_v0.32.5.json` from `ml-ecosystem-snapshots` v0.0.9.
+        snapshot_path: Optional explicit snapshot file path override.
+        ecosystem_path: Optional explicit ecosystem snapshot file path override.
+        snapshot_name: Packaged snapshot identifier in `ml_ecosystem_snapshots` (default `'mlx_v0.33.0.json'`).
 
     Returns:
         True if all snapshot modules, classes, fields, functions, args, and docstrings pass, False otherwise.
 
     """
-    if not os.path.exists(snapshot_path):
-        print(f"Error: {snapshot_path} not found.")
+    primary_override = snapshot_path if snapshot_path is not None else ecosystem_path
+    resolved_primary = _resolve_packaged_snapshot(
+        snapshot_path=primary_override,
+        snapshot_name=snapshot_name,
+    )
+    if resolved_primary is None:
+        target_desc = primary_override if primary_override is not None else snapshot_name
+        print(f"Error: {target_desc} not found.")
         return False
 
-    with open(snapshot_path, encoding="utf-8") as f:
-        snapshot: dict[str, dict[str, dict[str, str]]] = json.load(f)
+    raw_primary = _JSON_ADAPTER.validate_json(
+        pathlib.Path(resolved_primary).read_text(encoding="utf-8")
+    )
+    snapshot = (
+        _extract_module_symbols_from_snapshot(raw_primary) if isinstance(raw_primary, dict) else {}
+    )
 
     sys.path.insert(0, os.path.abspath("src"))
     import zero_mlx
@@ -644,12 +724,17 @@ def verify_snapshot(
         "mlx.optimizers": z_optim,
         "mlx.utils": z_utils,
     }
+    core_mirrors: dict[str, set[str]] = {
+        "mlx.core": get_public_api(z_core),
+        "mlx.core.fft": get_public_api(z_core_fft),
+        "mlx.core.linalg": get_public_api(z_core_linalg),
+        "mlx.core.random": get_public_api(z_core_random),
+    }
 
     zero_api: dict[str, set[str]] = {k: get_public_api(v) for k, v in mod_objects.items()}
     mod_ast_syms: dict[str, dict[str, AstSymbolSpec]] = {
         k: _extract_module_symbols(v) for k, v in mod_objects.items()
     }
-    core_api: set[str] = get_public_api(z_core)
 
     missing_total: int = 0
     if ecosystem_path is None:
@@ -658,66 +743,75 @@ def verify_snapshot(
 
     for mod_name, mlx_apis in snapshot.items():
         zero_mod_apis: set[str] = zero_api.get(mod_name, set())
-        missing: list[str] = [api_name for api_name in mlx_apis if api_name not in zero_mod_apis]
+        missing: list[str] = sorted(
+            api_name for api_name in mlx_apis if api_name not in zero_mod_apis
+        )
         if missing:
             missing_total += len(missing)
             print(f"Missing in {mod_name}: {len(missing)} APIs ({missing[:5]})")
-
-    missing_core = [
-        api_name for api_name in snapshot.get("mlx.core", {}) if api_name not in core_api
-    ]
-    if missing_core:
-        missing_total += len(missing_core)
-        print(f"Missing in zero_mlx.core: {len(missing_core)} APIs ({missing_core[:5]})")
-
-    candidates: list[str] = resolve_ecosystem_v009_path(ecosystem_path)
-    checked_v009: bool = False
-    for path in candidates:
-        if os.path.exists(path) and not checked_v009:
-            checked_v009 = True
-            with open(path, encoding="utf-8") as f:
-                eco_data = json.load(f)
-            cats = eco_data.get("categories", {})
-            valid_cats: dict[str, list[dict[str, str | list[str] | None]]] = {}
-            target_refs: list[GhostRef] = []
-            for cat_name, items in cats.items():
-                valid_items: list[dict[str, str | list[str] | None]] = []
-                for item in items:
-                    api_path = str(item.get("api_path", ""))
-                    name = str(item.get("name", ""))
-                    if "." in api_path:
-                        mod_name = api_path.rsplit(".", 1)[0]
-                        if mod_name in zero_api:
-                            if name not in zero_api[mod_name]:
-                                missing_total += 1
-                                print(f"Missing v0.0.9 symbol in {mod_name}: {name}")
-                            elif isinstance(item.get("params"), list):
-                                ref = GhostRef.model_validate(item)
-                                valid_items.append(item)
-                                sym_spec = mod_ast_syms[mod_name].get(ref.name)
-                                if sym_spec is None:
-                                    missing_total += 1
-                                else:
-                                    missing_total += _verify_symbol_spec_against_ref(ref, sym_spec)
-                                target_refs.append(ref)
-                                for alias_path in ref.aliases or ():
-                                    a_mod, a_name = alias_path.rsplit(".", 1)
-                                    if a_name not in zero_api.get(a_mod, set()):
-                                        missing_total += 1
-                                        print(f"Missing v0.0.9 alias in {a_mod}: {a_name}")
-                                    else:
-                                        target_refs.append(
-                                            ref.model_copy(
-                                                update={"name": a_name, "api_path": alias_path}
-                                            )
-                                        )
-                valid_cats[cat_name] = valid_items
-            report = score_compliance(
-                {"categories": valid_cats},
-                target_refs,
-                strict_c_extensions=False,
+        if mod_name in core_mirrors:
+            missing_mirror = sorted(
+                api_name for api_name in mlx_apis if api_name not in core_mirrors[mod_name]
             )
-            missing_total += len(report.missing) + len(report.mismatched)
+            if missing_mirror:
+                missing_total += len(missing_mirror)
+                print(
+                    f"Missing in zero_mlx.core mirror for {mod_name}: {len(missing_mirror)} APIs ({missing_mirror[:5]})"
+                )
+
+    eco_target = ecosystem_path if ecosystem_path is not None else resolved_primary
+    candidates: list[str] = resolve_ecosystem_v011_path(eco_target, snapshot_name=snapshot_name)
+    for path in candidates:
+        raw_eco = _JSON_ADAPTER.validate_json(pathlib.Path(path).read_text(encoding="utf-8"))
+        if not isinstance(raw_eco, dict):
+            continue
+        cats = raw_eco.get("categories")
+        if not isinstance(cats, dict):
+            continue
+        valid_cats: dict[str, JsonValue] = {}
+        target_refs: list[GhostRef] = []
+        for cat_name, items in cats.items():
+            if not isinstance(items, list):
+                continue
+            valid_items: list[JsonValue] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                api_path = str(item.get("api_path") or "")
+                name = str(item.get("name") or "")
+                if "." not in api_path:
+                    continue
+                mod_name = api_path.rsplit(".", 1)[0]
+                if mod_name not in zero_api:
+                    continue
+                if name not in zero_api[mod_name]:
+                    missing_total += 1
+                    print(f"Missing v0.0.11 symbol in {mod_name}: {name}")
+                elif isinstance(item.get("params"), list):
+                    ref = GhostRef.model_validate(item)
+                    valid_items.append(item)
+                    sym_spec = mod_ast_syms[mod_name].get(ref.name)
+                    if sym_spec is None:
+                        missing_total += 1
+                    else:
+                        missing_total += _verify_symbol_spec_against_ref(ref, sym_spec)
+                    target_refs.append(ref)
+                    for alias_path in ref.aliases or ():
+                        a_mod, a_name = alias_path.rsplit(".", 1)
+                        if a_name not in zero_api.get(a_mod, set()):
+                            missing_total += 1
+                            print(f"Missing v0.0.11 alias in {a_mod}: {a_name}")
+                        else:
+                            target_refs.append(
+                                ref.model_copy(update={"name": a_name, "api_path": alias_path})
+                            )
+            valid_cats[cat_name] = valid_items
+        report = score_compliance(
+            {"categories": valid_cats},
+            target_refs,
+            strict_c_extensions=False,
+        )
+        missing_total += len(report.missing) + len(report.mismatched)
 
     if missing_total == 0:
         print("API parity with snapshot verified successfully!")
@@ -728,17 +822,17 @@ def verify_snapshot(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for verifying snapshot API exports.
+    """CLI entrypoint for verifying snapshot API exports against `mlx_v0.33.0.json`.
 
     Args:
-        argv: Optional CLI arguments.
+        argv: Optional CLI arguments (`[snapshot_path_override]`).
 
     Returns:
         Exit code 0 on pass, 1 on failure.
 
     """
-    snap = argv[0] if argv else "mlx_api_snapshot.json"
-    if not verify_snapshot(snapshot_path=snap):
+    snap_override: str | None = argv[0] if argv else None
+    if not verify_snapshot(snapshot_path=snap_override):
         sys.exit(1)
     return 0
 

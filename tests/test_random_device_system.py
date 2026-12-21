@@ -1634,3 +1634,203 @@ def test_ops_and_nn_comprehensive(tmp_path: pathlib.Path) -> None:
     assert z_nn.losses.triplet_loss(mx.ones((2, 3)), mx.ones((2, 3)), mx.zeros((2, 3))).shape == (
         2,
     )
+
+
+def test_tier0_types_and_mlx_0330_apis() -> None:
+    """Verify Tier-0 `ml_switcheroo_types` round-trips and all new/updated MLX 0.33.0 operations."""
+    from ml_switcheroo_types import (
+        DType as Tier0DType,
+        Err,
+        Ok,
+        Ordering,
+        Valid,
+        parse_canonical_axis,
+        validate_concrete_shape,
+    )
+    from ml_switcheroo_types.device import (
+        Device as Tier0Device,
+        DeviceType as Tier0DeviceType,
+    )
+    import zero_mlx._types as z_types
+
+    # Tier-0 `_types.py` imports & MLX layout/paradigm constants
+    assert z_types.MLX_SPATIAL_LAYOUT is z_types.SpatialLayout.NHWC
+    assert z_types.MLX_CONV_KERNEL_LAYOUT is z_types.ConvKernelLayout.OHWI
+    assert z_types.MLX_STATE_PARADIGM is z_types.StateParadigm.TREE_MODULE
+    assert z_types.TREE_MODULE is z_types.StateParadigm.TREE_MODULE
+    ax_res = parse_canonical_axis(-1, 3)
+    assert isinstance(ax_res, Ok)
+    canon_ax: z_types.CanonicalAxisIndex = ax_res.value
+    assert int(canon_ax) == 2
+    shp_res = validate_concrete_shape((2, 4))
+    assert isinstance(shp_res, Valid)
+    val_shp: z_types.ValidatedShape = shp_res.value
+    assert tuple(val_shp) == (2, 4)
+
+    # Tier-0 `dtypes.py` witnesses, round-trips, and category tuples
+    for dt in z_dt.DType:
+        t0 = dt.to_tier0()
+        assert z_dt.DType.from_tier0(t0) == Ok(dt)
+        assert z_dt.MLX_TIER0_DTYPE_EQ.eq(dt, dt)
+        assert z_dt.MLX_TIER0_DTYPE_HASH.hash_value(dt) == z_dt.DTYPE_HASH.hash_value(t0)
+        assert z_dt.MLX_TIER0_DTYPE_PRETTY.render(dt) == dt.value
+        encoded_dt = z_dt.MLX_TIER0_DTYPE_STR_CODEC.encode(dt)
+        assert z_dt.MLX_TIER0_DTYPE_STR_CODEC.decode(encoded_dt) == Ok(dt)
+    assert z_dt.MLX_TIER0_DTYPE_ORD.compare(mx.bfloat16, mx.float32) is Ordering.LT
+    assert isinstance(z_dt.DType.from_tier0(Tier0DType.string), Err)
+    assert isinstance(z_dt.MLX_TIER0_DTYPE_STR_CODEC.decode("not_a_dtype"), Err)
+    assert isinstance(z_dt.MLX_TIER0_DTYPE_STR_CODEC.decode("string"), Err)
+    assert z_dt.issubdtype(Tier0DType.string, z_dt.generic) is False
+
+    # Tier-0 `device.py` witnesses, `metal` / `gpu:idx` parsing, setters, and error branches
+    d_metal = mx.Device("metal", 0)
+    assert d_metal == mx.Device(mx.gpu, 0)
+    d_gpu1 = mx.Device("gpu:1")
+    assert d_gpu1.type == mx.gpu and d_gpu1.index == 1
+    assert mx.Device(Tier0DeviceType.METAL, 2) == mx.Device(mx.gpu, 2)
+    assert mx.Device(Tier0Device(device_type=Tier0DeviceType.CPU, index=3)).index == 3
+    d_mut = mx.Device(mx.cpu, 0)
+    d_mut.type = mx.gpu
+    d_mut.index = 4
+    assert d_mut == mx.Device(mx.gpu, 4)
+    assert mx.core.synchronize is mx.synchronize
+    from zero_mlx.device import (
+        MLX_TIER0_DEVICE_EQ,
+        MLX_TIER0_DEVICE_HASH,
+        MLX_TIER0_DEVICE_ORD,
+        MLX_TIER0_DEVICE_PRETTY,
+        MLX_TIER0_DEVICE_STR_CODEC,
+        Device,
+        DeviceType,
+        parse_device_spec_result,
+    )
+
+    assert MLX_TIER0_DEVICE_EQ.eq(d_gpu1, mx.Device(mx.gpu, 1))
+    assert MLX_TIER0_DEVICE_ORD.compare(mx.Device(mx.cpu, 0), d_gpu1) is Ordering.LT
+    assert MLX_TIER0_DEVICE_HASH.hash_value(d_gpu1) == hash(d_gpu1)
+    assert MLX_TIER0_DEVICE_PRETTY.render(d_gpu1) == "gpu:1"
+    assert MLX_TIER0_DEVICE_STR_CODEC.decode(MLX_TIER0_DEVICE_STR_CODEC.encode(d_gpu1)) == Ok(
+        d_gpu1
+    )
+    assert MLX_TIER0_DEVICE_STR_CODEC.decode("metal:0") == Ok(mx.Device(mx.gpu, 0))
+    assert isinstance(MLX_TIER0_DEVICE_STR_CODEC.decode("bad_dev_xyz"), Err)
+    assert isinstance(MLX_TIER0_DEVICE_STR_CODEC.decode("tpu:0"), Err)
+    assert isinstance(Device.from_tier0(Tier0Device(device_type=Tier0DeviceType.TPU, index=0)), Err)
+    assert Device.from_tier0(Tier0Device(device_type=Tier0DeviceType.GPU, index=1)) == Ok(d_gpu1)
+    assert isinstance(DeviceType.from_tier0(Tier0DeviceType.TPU), Err)
+    assert isinstance(parse_device_spec_result(Tier0DeviceType.TPU, 0), Err)
+    assert isinstance(parse_device_spec_result("tpu", 0), Err)
+    assert isinstance(parse_device_spec_result("cpu", -1), Err)
+    assert isinstance(parse_device_spec_result("cpu", True), Err)
+
+    # `mx.signbit` / `mx.core.signbit`
+    sb_float = mx.signbit(array([-2.0, -0.0, 0.0, 3.5, float("-nan")], dtype=mx.float32))
+    assert sb_float.dtype == mx.bool_
+    assert sb_float.tolist() == [True, True, False, False, True]
+    assert mx.core.signbit(array([-3, 0, 4], dtype=mx.int32)).tolist() == [True, False, False]
+    assert mx.signbit(array([0, 5], dtype=mx.uint32)).tolist() == [False, False]
+    assert mx.signbit(array([True, False], dtype=mx.bool_)).tolist() == [False, False]
+    with pytest.raises(ValueError):
+        mx.signbit(array([1.0 + 2.0j], dtype=mx.complex64))
+
+    # `mx.grouped_mm` / `mx.core.grouped_mm`
+    tok_a = array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype=mx.float32)
+    exp_b = array(
+        [
+            [[1.0, 0.0], [0.0, 1.0]],
+            [[2.0, 0.0], [0.0, 2.0]],
+        ],
+        dtype=mx.float32,
+    )
+    g_out_e = mx.grouped_mm(tok_a, exp_b, token_offsets=array([1, 3], dtype=mx.uint32))
+    assert g_out_e.tolist() == [[1.0, 2.0], [6.0, 8.0], [10.0, 12.0]]
+    g_out_ep1 = mx.core.grouped_mm(tok_a, exp_b, token_offsets=array([0, 1, 3], dtype=mx.uint32))
+    assert g_out_ep1.tolist() == g_out_e.tolist()
+    g_out_pairs = mx.grouped_mm(
+        tok_a, exp_b, token_offsets=array([[0, 1], [2, 3]], dtype=mx.uint32)
+    )
+    assert g_out_pairs.tolist() == [[1.0, 2.0], [0.0, 0.0], [10.0, 12.0]]
+    assert mx.grouped_mm(tok_a, exp_b, token_offsets=array([0, 3], dtype=mx.uint32)).shape == (3, 2)
+    assert mx.grouped_mm(
+        tok_a, exp_b, token_offsets=array([[0, 1], [1, 1]], dtype=mx.uint32)
+    ).tolist() == [[1.0, 2.0], [0.0, 0.0], [0.0, 0.0]]
+    empty_tok = mx.zeros((0, 2), dtype=mx.float32)
+    assert mx.grouped_mm(empty_tok, exp_b, token_offsets=array([0, 0], dtype=mx.uint32)).shape == (
+        0,
+        2,
+    )
+    with pytest.raises(ValueError):
+        mx.grouped_mm(array([1.0, 2.0]), exp_b, token_offsets=array([1, 2]))
+    with pytest.raises(ValueError):
+        mx.grouped_mm(tok_a, exp_b, token_offsets=array([1, 2, 3, 4]))
+    with pytest.raises(ValueError):
+        mx.grouped_mm(tok_a, exp_b, token_offsets=mx.zeros((2, 3), dtype=mx.int32))
+
+    # `mx.fft.hfft`, `ihfft`, `fftfreq(..., dtype=...)`, `rfftfreq(..., dtype=...)`, and `mx.core.fft`
+    real_sig = array([1.0, 2.0, 3.0, 2.0], dtype=mx.float32)
+    ih_spec = mx.core.fft.ihfft(real_sig)
+    assert ih_spec.dtype == mx.complex64 and ih_spec.shape == (3,)
+    rec_real = mx.core.fft.hfft(ih_spec, n=4)
+    assert rec_real.dtype == mx.float32
+    assert bool(mx.allclose(rec_real, real_sig, atol=1e-4).item()) is True
+    ih_f64 = mx.fft.ihfft(array([1.0, 2.0, 1.0, 0.0], dtype=mx.float64), norm="ortho")
+    assert ih_f64.dtype == mx.complex128
+    assert mx.fft.hfft(ih_f64, n=4, norm="ortho").dtype == mx.float64
+    assert mx.fft.fftfreq(4, d=1.0, dtype=mx.float64).dtype == mx.float64
+    assert mx.fft.rfftfreq(4, d=1.0, dtype=mx.float16).dtype == mx.float16
+    stft_spec = mx.core.fft.stft(mx.ones((16,), dtype=mx.float32), n_fft=8)
+    assert mx.core.fft.istft(stft_spec, n_fft=8, length=16).shape == (16,)
+
+    # `mx.linalg.vector_norm`, `matrix_norm`, `diagonal`, `trace`, and linalg aliases
+    vec_m = array([[3.0, -4.0], [0.0, 5.0]], dtype=mx.float32)
+    assert mx.core.linalg.vector_norm(vec_m, axis=1).tolist() == [5.0, 5.0]
+    assert mx.linalg.vector_norm(vec_m, axis=1, ord=1).tolist() == [7.0, 5.0]
+    assert mx.linalg.vector_norm(vec_m, axis=1, ord=0).tolist() == [2.0, 1.0]
+    assert mx.linalg.vector_norm(vec_m, axis=1, ord=float("inf")).tolist() == [4.0, 5.0]
+    assert mx.linalg.vector_norm(vec_m, axis=1, ord=float("-inf")).tolist() == [3.0, 0.0]
+    assert mx.linalg.vector_norm(vec_m, axis=[0, 1], keepdims=True, ord=3.0).shape == (1, 1)
+    assert mx.linalg.vector_norm(array([3, 4], dtype=mx.int32)).item() == pytest.approx(5.0)
+    assert mx.linalg.matrix_norm(vec_m, keepdims=True, ord="fro").shape == (1, 1)
+    assert mx.matrix_norm(a=vec_m, ord="fro").ndim == 0
+
+    batched_m = mx.arange(12, dtype=mx.float32).reshape((3, 2, 2))
+    assert mx.core.linalg.diagonal(batched_m).shape == (3, 2)
+    assert mx.core.linalg.trace(batched_m, dtype=mx.float64).dtype == mx.float64
+    with pytest.raises(ValueError):
+        mx.linalg.diagonal(array([1.0, 2.0]))
+    with pytest.raises(ValueError):
+        mx.linalg.trace(array([1.0, 2.0]))
+
+    assert mx.core.linalg.matmul(mx.eye(2), vec_m).tolist() == vec_m.tolist()
+    assert mx.core.linalg.matrix_transpose(vec_m).shape == (2, 2)
+    assert mx.core.linalg.outer(array([1.0, 2.0]), array([3.0, 4.0])).shape == (2, 2)
+    assert mx.core.linalg.tensordot(mx.ones((2, 2)), mx.ones((2, 2)), axes=1).shape == (2, 2)
+    assert mx.core.linalg.vecdot(array([1.0, 2.0]), array([3.0, 4.0])).item() == 11.0
+
+    # `quantized_matmul` & `gather_qmm` with `global_scale`
+    gs = array(2.0, dtype=mx.float32)
+    w_gs = mx.ones((2, 32), dtype=mx.float32)
+    q_gs = mx.quantize(w_gs, group_size=32, bits=4, mode="nvfp4", global_scale=gs)
+    assert len(q_gs) == 2
+    wq_gs, sc_gs = q_gs
+    qmm_gs = mx.quantized_matmul(
+        mx.ones((1, 32), dtype=mx.float32),
+        wq_gs,
+        sc_gs,
+        group_size=32,
+        bits=4,
+        mode="nvfp4",
+        global_scale=gs,
+    )
+    assert qmm_gs.shape == (1, 2)
+    gqmm_gs = mx.gather_qmm(
+        mx.ones((1, 32), dtype=mx.float32),
+        mx.expand_dims(wq_gs, axis=0),
+        mx.expand_dims(sc_gs, axis=0),
+        rhs_indices=array([0], dtype=mx.uint32),
+        group_size=32,
+        bits=4,
+        mode="nvfp4",
+        global_scale=gs,
+    )
+    assert gqmm_gs.shape == (1, 1, 2)

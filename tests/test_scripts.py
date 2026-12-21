@@ -455,30 +455,43 @@ def test_generate_snapshot_and_parity(tmp_path: pathlib.Path) -> None:
     refs = gsnap.collect_ghost_snapshot(include_nonpublic=False)
     assert isinstance(refs, dict)
 
+    assert gsnap._is_stale_user_cache("~/.cache/ml_ecosystem_snapshots/mlx_v0.33.0.json") is True
+    assert gsnap._is_stale_user_cache(str(tmp_path / "snap.json")) is False
+
+    live_res = gsnap.extract_live_mlx_snapshot(include_nonpublic=False)
+    assert gsnap.main(["--extract-live"]) == 1
+    assert gsnap.main(["--extract-live", "--framework", "ir"]) == 0
+    _ = live_res
+
     eco_file = tmp_path / "eco.json"
     _write_lines(
         eco_file,
         [
-            '{"categories": {"array_api": [{"name": "add", "api_path": "mlx.core.add", "kind": "function", "params": [{"name": "a", "kind": "POSITIONAL_OR_KEYWORD"}], "aliases": ["mlx.core.abs", "mlx.core.missing_alias_xyz"], "docstring": ""}, {"name": "annotations", "api_path": "mlx.core.annotations", "kind": "function", "params": [], "docstring": "Doc"}, {"name": "abs", "api_path": "mlx.core.abs", "kind": "function", "params": "bad_params_not_list", "docstring": "Doc"}, {"name": "bad_p", "api_path": "mlx.unknown.bad_p", "kind": "function", "params": [{"name": "a"}, "bad_param"], "docstring": ""}, {"name": "no_dot", "api_path": "nodot"}, {"name": "missing_sym", "api_path": "mlx.core.missing_sym", "kind": "function", "params": "not_a_list", "docstring": "Doc"}]}}'
+            '{"categories": {"skip_not_list": 1, "array_api": ["skip_not_dict", {"name": "add", "api_path": "mlx.core.add", "kind": "function", "params": [{"name": "a", "kind": "POSITIONAL_OR_KEYWORD"}, {"name": "args", "kind": "VAR_POSITIONAL"}], "aliases": ["mlx.core.abs", "mlx.core.missing_alias_xyz"], "docstring": ""}, {"name": "add", "api_path": "mlx.core.add", "kind": "function", "params": [], "aliases": ["mlx.core.abs"], "docstring": "Duplicate"}, {"name": "annotations", "api_path": "mlx.core.annotations", "kind": "function", "params": [], "docstring": "Doc"}, {"name": "abs", "api_path": "mlx.core.abs", "kind": "function", "params": "bad_params_not_list", "docstring": "Doc"}, {"name": "bad_p", "api_path": "mlx.unknown.bad_p", "kind": "function", "params": [{"name": "a"}, "bad_param"], "aliases": [123, "nodot", ".empty"], "docstring": ""}, {"name": "no_dot", "api_path": "nodot"}, {"name": "empty_mod", "api_path": ".bad"}, {"name": "missing_sym", "api_path": "mlx.core.missing_sym", "kind": "function", "params": "not_a_list", "docstring": "Doc"}]}}'
         ],
     )
-    out_snap = tmp_path / "snap.json"
-    snap = gsnap.generate_snapshot_file(output_path=str(out_snap), cache_path=str(eco_file))
+    snap = gsnap.load_packaged_mlx_snapshot(snapshot_path=str(eco_file))
     assert "mlx.core" in snap
     assert "add" in snap["mlx.core"]
-    assert gsnap.main(["--output", str(out_snap), "--cache-path", str(eco_file)]) == 0
-    assert (
-        gsnap.generate_snapshot_file(
-            output_path=str(out_snap), cache_path=str(tmp_path / "none.json")
-        )
-        == {}
-    )
-    assert gsnap.load_cached_ecosystem_snapshot(cache_path=None) is not None
-    assert len(gsnap._resolve_snapshot_candidates(snapshot_name="missing_mlx_snap")) == 2
-    assert len(cap._resolve_ecosystem_candidates(snapshot_name="missing_mlx_snap")) == 2
-    assert len(cas.resolve_ecosystem_v009_path(snapshot_name="missing_mlx_snap")) == 2
+    assert gsnap.main(["--snapshot-path", str(eco_file)]) == 0
+    assert gsnap.main(["--snapshot", "missing_mlx_snap"]) == 1
+    assert gsnap.main([]) == 0
+    assert gsnap.load_packaged_mlx_snapshot(snapshot_path=str(tmp_path / "none.json")) == {}
+
+    list_json = tmp_path / "list.json"
+    _write_lines(list_json, ["[1, 2, 3]"])
+    assert gsnap.load_packaged_mlx_snapshot(snapshot_path=str(list_json)) == {}
+
+    assert gsnap.load_packaged_mlx_snapshot(snapshot_path=None) != {}
+    assert gsnap.resolve_packaged_mlx_snapshot_path(snapshot_name="missing_mlx_snap") is None
+    assert cap.check_parity(snapshot_name="missing_mlx_snap") is False
+    assert cas.resolve_ecosystem_v011_path(snapshot_name="missing_mlx_snap") == []
 
     assert cap.check_parity(snapshot_path=str(tmp_path / "nonexistent.json")) is False
+    assert (
+        cap.check_parity(snapshot_path=str(list_json), missing_api_path=str(tmp_path / "L.md"))
+        is False
+    )
     assert cap.main([]) == 0
     with pytest.raises(SystemExit):
         cap.main([str(tmp_path / "nonexistent.json")])
@@ -489,38 +502,65 @@ def test_generate_snapshot_and_parity(tmp_path: pathlib.Path) -> None:
     _write_lines(
         custom_snap,
         [
-            f'{{"mlx.core": {{"missing_op": {{"signature": "{long_sig}", "doc_str": "{long_doc}"}}, "add": {{"signature": "(a, b)", "doc_str": "Add"}}}}, "mlx.core.sub": {{"missing_op": {{"signature": "(x)", "doc_str": "Sub"}}}}}}'
+            f'{{"skip_non_dict": 1, "mlx.empty_mod": {{"skip": 1}}, "mlx.core": {{"missing_op": {{"signature": "{long_sig}", "doc_str": "{long_doc}"}}, "short_missing": {{"signature": "(x)", "doc_str": "Short"}}, "add": {{"signature": "(a, b)", "doc_str": "Add"}}}}, "mlx.core.sub": {{"missing_op": {{"signature": "(x)", "doc_str": "Sub"}}}}}}'
         ],
     )
+    assert "mlx.core" in gsnap.load_packaged_mlx_snapshot(snapshot_path=str(custom_snap))
     missing_md = tmp_path / "MISSING.md"
     assert (
         cap.check_parity(
             snapshot_path=str(custom_snap),
             src_dir="src/zero_mlx",
             missing_api_path=str(missing_md),
-            ecosystem_path=str(eco_file),
         )
         is False
     )
-
     assert (
         cap.check_parity(
-            snapshot_path=str(custom_snap),
+            snapshot_path=str(eco_file),
             src_dir="src/zero_mlx",
             missing_api_path=str(missing_md),
-            ecosystem_path=str(tmp_path / "none.json"),
         )
         is False
     )
+    ok_custom_snap = tmp_path / "ok_custom_snap.json"
+    _write_lines(
+        ok_custom_snap, ['{"mlx.core": {"add": {"signature": "(a, b)", "doc_str": "Add"}}}']
+    )
+    ok_md = tmp_path / "OK_MISSING.md"
+    assert cap.check_parity(snapshot_path=str(ok_custom_snap), missing_api_path=str(ok_md)) is False
+    assert cap.check_parity(snapshot_path=str(ok_custom_snap), missing_api_path=str(ok_md)) is True
 
     assert cas.get_public_api(None) == set()
     assert cas.verify_snapshot(snapshot_path=str(tmp_path / "nonexistent.json")) is False
+    assert cas.verify_snapshot(snapshot_name="missing_mlx_snap") is False
+    assert (
+        cas.verify_snapshot(
+            snapshot_path=str(custom_snap),
+            ecosystem_path=str(custom_snap),
+        )
+        is False
+    )
     assert (
         cas.verify_snapshot(
             snapshot_path=str(custom_snap),
             ecosystem_path=str(eco_file),
         )
         is False
+    )
+    assert (
+        cas.verify_snapshot(
+            snapshot_path=str(eco_file),
+            ecosystem_path=str(eco_file),
+        )
+        is False
+    )
+    assert (
+        cas.verify_snapshot(
+            snapshot_path=str(list_json),
+            ecosystem_path=str(list_json),
+        )
+        is True
     )
     assert (
         cas.verify_snapshot(
@@ -720,9 +760,37 @@ def test_compiler_completeness_and_matrix_and_badges(tmp_path: pathlib.Path) -> 
     mat_snap = gam.generate_matrix(
         docs_dir=str(tmp_path / "nonexistent_docs"),
         output_file=str(snap_matrix),
-        snapshot_path="mlx_api_snapshot.json",
     )
     assert "mlx.core" in mat_snap
+    eco_mat_json = tmp_path / "eco_mat.json"
+    _write_lines(
+        eco_mat_json,
+        [
+            '{"categories": {"skip": 1, "arr": ["skip", {"api_path": "nodot"}, {"api_path": ".bad"}, {"api_path": "mlx.core.add", "aliases": [123, "mlx.core.linalg.matmul"]}]}}'
+        ],
+    )
+    assert "mlx.core" in gam.generate_matrix(
+        docs_dir=str(tmp_path / "nonexistent_docs"),
+        output_file=str(snap_matrix),
+        snapshot_path=str(eco_mat_json),
+    )
+    mod_mat_json = tmp_path / "mod_mat.json"
+    _write_lines(mod_mat_json, ['{"skip": 1, "mlx.core": {"add": {"doc_str": "Add"}}}'])
+    assert "mlx.core" in gam.generate_matrix(
+        docs_dir=str(tmp_path / "nonexistent_docs"),
+        output_file=str(snap_matrix),
+        snapshot_path=str(mod_mat_json),
+    )
+    assert "Requirement:" in gam.generate_matrix(
+        docs_dir=str(tmp_path / "nonexistent_docs"),
+        output_file=str(snap_matrix),
+        snapshot_name="missing_mlx_snap",
+    )
+    assert "Requirement:" in gam.generate_matrix(
+        docs_dir=str(tmp_path / "nonexistent_docs"),
+        output_file=str(snap_matrix),
+        snapshot_path=str(tmp_path / "missing_mat.json"),
+    )
     assert gam.main([]) == 0
 
     assert ubadges.get_color(100.0) == "brightgreen"
@@ -759,10 +827,11 @@ def test_compiler_completeness_and_matrix_and_badges(tmp_path: pathlib.Path) -> 
         pathlib.Path("README.md").write_text(orig_readme, encoding="utf-8")
 
     runtime_wheels: tuple[str, ...] = (
-        "https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.11/ml_switcheroo_ir-0.0.11-py3-none-any.whl",
-        "https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.6/ml_switcheroo_compiler-0.0.6-py3-none-any.whl",
+        "https://github.com/SamuelMarks/ml-switcheroo-types/releases/download/v0.0.2/ml_switcheroo_types-0.0.2-py3-none-any.whl",
+        "https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.12/ml_switcheroo_ir-0.0.12-py3-none-any.whl",
+        "https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.7/ml_switcheroo_compiler-0.0.7-py3-none-any.whl",
     )
-    snapshots_wheel: str = "https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl"
+    snapshots_wheel: str = "https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.11/ml_ecosystem_snapshots-0.0.11-py3-none-any.whl"
     cdd_wheel: str = "https://github.com/offscale/cdd-python/releases/download/v0.0.99rc46/cdd-0.0.99rc46-py3-none-any.whl"
     griffe_vcs: str = "griffe @ git+https://github.com/SamuelMarks/griffe.git@rest"
     req_runtime_text = _resolve_requirements_chain(pathlib.Path("requirements.txt"))
@@ -803,8 +872,8 @@ def test_compiler_completeness_and_matrix_and_badges(tmp_path: pathlib.Path) -> 
 
     init_text = pathlib.Path("src/zero_mlx/__init__.py").read_text(encoding="utf-8")
     core_init_text = pathlib.Path("src/zero_mlx/core/__init__.py").read_text(encoding="utf-8")
-    assert '__version__: str = "0.32.5"' in init_text
-    assert "0.32.5" not in core_init_text
+    assert '__version__: str = "0.33.0"' in init_text
+    assert "0.33.0" not in core_init_text
     assert "from zero_mlx import __version__" in core_init_text
 
     workflows = sorted(p.name for p in pathlib.Path(".github/workflows").iterdir() if p.is_file())
